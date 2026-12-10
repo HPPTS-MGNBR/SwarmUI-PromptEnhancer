@@ -32,6 +32,13 @@ Default sampling values should be sensible for most models, and are accessible w
 
 ## Usage
 
+### Keeping text out of the LLM
+
+Wrap text in `<peignore:...>` (eg a LoRA trigger phrase, quality boilerplate) to send it to the diffusion model as-is,
+without the prompt upsampler ever seeing it. Tags inside it (`<wildcard:>`, `<random:>`, ...) still resolve.
+It is put back ahead of the enhanced text if it was ahead of any other text in the prompt, after it otherwise.
+Without Prompt Enhancer, it is just plain text.
+
 ### During generation
 
 Enable the **Prompt Enhancer** group in the parameters column, set your params, then generate.

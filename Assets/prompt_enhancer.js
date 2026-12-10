@@ -413,5 +413,9 @@ class PromptEnhancerButton {
 
 promptEnhancerButton = new PromptEnhancerButton();
 
+promptTabComplete.registerPrefix('peignore', 'Prompt Enhancer: text kept in the prompt as-is, but never shown to the prompt upsampler (eg a LoRA trigger phrase, boilerplate). Placed ahead of the enhanced text if written ahead of any other text, after it otherwise.', (prefix) => {
+    return ['\nText to keep out of the prompt upsampler.'];
+});
+
 // In the 'More' dropdown, not in the visible button row. Also shown in the history panel: extensions that wrap 'buttonsForImage' (eg Base2Edit) can drop its 'isCurrentImage' argument, which would hide a current-image-only button everywhere.
 registerMediaButton('PE Caption', src => promptEnhancerButton.caption(src), 'Prompt Enhancer: describe this image with the prompt upsampler, and replace the prompt with the description.\nUses the built-in \'Caption\' system prompt, unless you picked another one than \'Default\'.', ['image']);

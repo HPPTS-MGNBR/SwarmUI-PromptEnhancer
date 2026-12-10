@@ -114,6 +114,8 @@ public class PromptEnhancerExtension : Extension
             }
         });
         RegisterParams();
+        T2IPromptHandling.PromptTagProcessors[IgnoreTag] = ProcessIgnoreTag;
+        T2IPromptHandling.PromptTagLengthEstimators[IgnoreTag] = (data, _) => T2IPromptHandling.ProcessPromptLikeForLength(data);
         API.RegisterAPICall(PromptEnhancerListSystemPrompts, false, Permissions.BasicImageGeneration);
         API.RegisterAPICall(PromptEnhancerSaveSystemPrompt, true, PermEditSystemPrompts);
         API.RegisterAPICall(PromptEnhancerDeleteSystemPrompt, true, PermEditSystemPrompts);
@@ -270,6 +272,50 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Prompt functions that define a variable or macro: resolved for text generation too, but also kept, silenced, so later sections can still use them.</summary>
     public static HashSet<string> DefinitionFunctions = ["setvar", "setmacro"];
 
+    /// <summary>Prompt tag whose text goes to the diffusion model as-is, but is never shown to the prompt upsampler (eg a LoRA trigger phrase, boilerplate).</summary>
+    public const string IgnoreTag = "peignore";
+
+    /// <summary>The resolved texts of each generation's '&lt;peignore:...&gt;' tags, in prompt order.</summary>
+    static readonly ConditionalWeakTable<T2IParamInput, List<string>> IgnoredTexts = new();
+
+    /// <summary>Resolves a '&lt;peignore:...&gt;' tag to its plain text, which stays in the prompt, and remembers that text so <see cref="Apply"/> can keep it from the prompt upsampler.</summary>
+    static string ProcessIgnoreTag(string data, T2IPromptHandling.PromptTagContext context)
+    {
+        string text = context.Parse(data).Trim();
+        if (context.Input is not null && text != "")
+        {
+            IgnoredTexts.GetOrCreateValue(context.Input).Add(text);
+        }
+        return text;
+    }
+
+    static bool IsBlank(string text) => text.All(c => char.IsWhiteSpace(c) || c == ',');
+
+    /// <summary>Takes the given ignored texts out of a prompt text: returns what the prompt upsampler gets, and the ignored texts found in it, split between those ahead of any other text and the rest.</summary>
+    static (string Visible, List<string> Before, List<string> After) SplitIgnored(string text, List<string> ignored)
+    {
+        List<string> before = [], after = [];
+        foreach (string part in ignored)
+        {
+            int index = text.IndexOf(part, StringComparison.Ordinal);
+            if (index < 0)
+            {
+                continue;
+            }
+            (IsBlank(text[..index]) ? before : after).Add(part);
+            text = text[..index] + text[(index + part.Length)..];
+        }
+        return (text.Trim().Trim(',').Trim(), before, after);
+    }
+
+    /// <summary>Joins two texts or text outputs with a space, in the workflow.</summary>
+    static JArray Concat(WorkflowGenerator g, JToken first, JToken second) => [g.CreateNode("StringConcatenate", new JObject()
+    {
+        ["string_a"] = first,
+        ["string_b"] = second,
+        ["delimiter"] = " "
+    }), 0];
+
     /// <summary>Lists the top-level '&lt;...&gt;' tags in a prompt (nested tags stay part of their parent), as (start, end) index ranges.</summary>
     static List<(int Start, int End)> TopLevelTags(string text)
     {
@@ -316,7 +362,7 @@ public class PromptEnhancerExtension : Extension
 
     /// <summary>Enhances the prompt on its own, without generating an image, for the 'Enhance' button above the prompt box.
     /// Only the global text before the first section ('&lt;base&gt;', '&lt;segment:...&gt;', ...) is enhanced, sections are kept as-is after it.
-    /// In that text, prompt functions are resolved first (see <see cref="TextFunctions"/>), and tags that act on the generation itself (loras, presets, ...) are kept after the enhanced text.</summary>
+    /// In that text, prompt functions are resolved first (see <see cref="TextFunctions"/>), and other tags (loras, presets, '&lt;peignore:...&gt;', ...) are kept out of the upsampler and put back: ahead of the enhanced text if they were ahead of any text, after it otherwise.</summary>
     public static async Task<JObject> PromptEnhancerEnhancePromptWS(Session session, WebSocket socket,
         [API.APIParameter("Raw mapping of the generate tab's current parameters, same format as 'GenerateText2Image'.")] JObject rawInput)
     {
@@ -326,20 +372,27 @@ public class PromptEnhancerExtension : Extension
         string head = prompt[..sectionStart];
         string tail = prompt[sectionStart..].Trim();
         StringBuilder source = new();
-        List<string> kept = [];
+        // Kept tags ahead of any text (eg a '<peignore:trigger phrase>') stay ahead of the enhanced text, the others go after it.
+        List<string> keptBefore = [], kept = [];
+        bool hasText = false;
         int last = 0;
         foreach ((int start, int end) in TopLevelTags(head))
         {
             source.Append(head[last..start]);
+            hasText |= !IsBlank(head[last..start]);
             string tag = head[start..end];
             string prefix = TagPrefix(tag);
             if (TextFunctions.Contains(prefix) || DefinitionFunctions.Contains(prefix))
             {
                 source.Append(tag);
             }
-            if (!TextFunctions.Contains(prefix))
+            if (TextFunctions.Contains(prefix))
             {
-                kept.Add(DefinitionFunctions.Contains(prefix) ? SilenceDefinition(tag) : tag);
+                hasText = true;
+            }
+            else
+            {
+                (hasText ? kept : keptBefore).Add(DefinitionFunctions.Contains(prefix) ? SilenceDefinition(tag) : tag);
             }
             last = end;
         }
@@ -357,9 +410,9 @@ public class PromptEnhancerExtension : Extension
             input.Set(SystemPrompt, DefaultSystemPrompt);
         }
         string enhanced = await RunStandalone(input, resolved, socket);
-        if (enhanced is not null && kept.Any())
+        if (enhanced is not null)
         {
-            enhanced = $"{enhanced} {string.Join(" ", kept)}";
+            enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
         }
         return PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
     }
@@ -423,7 +476,7 @@ public class PromptEnhancerExtension : Extension
             g.FinalLoadedModel = model;
             g.FinalLoadedModelList = [model];
             (g.FinalLoadedModel, g.CurrentModel, g.CurrentTextEnc, g.CurrentVae) = g.CreateModelLoader(model, "Base", "4", sectionId: T2IParamInput.SectionID_BaseOnly);
-            Enhance(g, Prepare(g, g.CurrentTextEnc.Path), prompt, "enhanced_prompt", g.CurrentTextEnc.Path);
+            SaveMetadata(g, "enhanced_prompt", Enhance(g, Prepare(g, g.CurrentTextEnc.Path), prompt, "enhanced_prompt", g.CurrentTextEnc.Path));
             Task started = null;
             input.ReceiveRawBackendData = (type, data) =>
             {
@@ -487,16 +540,39 @@ public class PromptEnhancerExtension : Extension
         Setup setup = null;
         Dictionary<string, JArray> enhanced = [];
         int subIndex = 0;
+        List<string> ignored = IgnoredTexts.TryGetValue(g.UserInput, out List<string> ignoredTexts) ? ignoredTexts : [];
         // 'clip' is the text encoder the encode node being replaced uses - the latest one, with LoRAs and other patches applied. A text enhanced once is reused by later nodes.
-        JArray enhance(string text, JArray clip)
+        // '<peignore:...>' texts are kept from the upsampler, then put back: ahead of the enhanced text if they were ahead of any other text, after it otherwise.
+        JToken enhance(string text, JArray clip)
         {
-            if (!enhanced.TryGetValue(text, out JArray result))
+            (string visible, List<string> before, List<string> after) = SplitIgnored(text, ignored);
+            if (visible == "")
+            {
+                return text;
+            }
+            string metaKey = null;
+            if (!enhanced.TryGetValue(visible, out JArray result))
             {
                 setup ??= Prepare(g, clip);
-                result = Enhance(g, setup, text, text == global ? "enhanced_prompt" : $"enhanced_subprompt_{LetterIndex(subIndex++)}", clip);
-                enhanced[text] = result;
+                metaKey = text == global ? "enhanced_prompt" : $"enhanced_subprompt_{LetterIndex(subIndex++)}";
+                result = Enhance(g, setup, visible, metaKey, clip);
+                enhanced[visible] = result;
             }
-            return result;
+            JToken full = result;
+            if (before.Any())
+            {
+                full = Concat(g, string.Join(" ", before), full);
+            }
+            if (after.Any())
+            {
+                full = Concat(g, full, string.Join(" ", after));
+            }
+            // The metadata shows the full text the encoder gets, '<peignore:...>' texts included, saved once per enhanced text.
+            if (metaKey is not null)
+            {
+                SaveMetadata(g, metaKey, full);
+            }
+            return full;
         }
         // Encode nodes are created with dynamic IDs across many workflow steps, so match them by their text instead. Snapshot, since enhancing adds nodes.
         foreach (JToken node in g.Workflow.Values().ToArray())
@@ -519,13 +595,7 @@ public class PromptEnhancerExtension : Extension
             else if (global != "" && text.StartsWith(global) && suffixes.Contains(text[global.Length..].Trim()))
             {
                 string suffix = text[global.Length..].Trim();
-                string joined = g.CreateNode("StringConcatenate", new JObject()
-                {
-                    ["string_a"] = enhance(global, clip),
-                    ["string_b"] = subPrompts.Contains(suffix) ? enhance(suffix, clip) : suffix,
-                    ["delimiter"] = " "
-                });
-                inputs[textKey] = new JArray(joined, 0);
+                inputs[textKey] = Concat(g, enhance(global, clip), subPrompts.Contains(suffix) ? enhance(suffix, clip) : suffix);
             }
             else if (subPrompts.Contains(text))
             {
@@ -839,7 +909,8 @@ public class PromptEnhancerExtension : Extension
         }
     }
 
-    /// <summary>Creates a 'TextGenerate' node for one prompt, plus metadata nodes so the user can see what came out of it.</summary>
+    /// <summary>Creates a 'TextGenerate' node for one prompt, plus the metadata node for its reasoning if thinking is on.
+    /// The caller saves the text itself under 'metaKey', once it knows the full text that goes on to the encoder.</summary>
     static JArray Enhance(WorkflowGenerator g, Setup setup, string userPrompt, string metaKey, JArray modelClip)
     {
         JArray clip = setup.Clip;
@@ -858,15 +929,14 @@ public class PromptEnhancerExtension : Extension
         inputs["clip"] = clip.DeepClone();
         inputs["prompt"] = userPrompt;
         string gen = g.CreateNode(g.Features.Contains(TextGenerateV2Feature) ? "TextGenerateV2" : "TextGenerate", inputs);
-        SaveMetadata(g, metaKey, [gen, 0]);
         if (inputs.Value<bool>("thinking"))
         {
-            SaveMetadata(g, $"{metaKey}_thinking", [gen, 1]);
+            SaveMetadata(g, $"{metaKey}_thinking", new JArray(gen, 1));
         }
         return [gen, 0];
     }
 
-    static void SaveMetadata(WorkflowGenerator g, string key, JArray value)
+    static void SaveMetadata(WorkflowGenerator g, string key, JToken value)
     {
         g.CreateNode("SwarmAddSaveMetadataWS", new JObject()
         {
