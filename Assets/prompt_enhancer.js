@@ -194,6 +194,121 @@ class PromptEnhancerSystemPrompts {
 
 promptEnhancerSystemPrompts = new PromptEnhancerSystemPrompts();
 
+/** Prompt Enhancer: list editor for the '[PE] LoRAs' parameter, in place of its raw text box (kept hidden, as the stored value).
+ * A dropdown adds a LoRA, each row has its strength and a button to remove it. */
+class PromptEnhancerLoras {
+    constructor() {
+        postParamBuildSteps.push(() => this.build());
+    }
+
+    /** Builds the editor next to the hidden text box, each time the parameter list is rebuilt. */
+    build() {
+        let box = document.getElementById('input_peloras');
+        if (!box || box.dataset.peLoraEditor) {
+            return;
+        }
+        box.dataset.peLoraEditor = 'true';
+        box.style.display = 'none';
+        box.closest('.auto-input').classList.add('pe-lora-box');
+        let editor = createDiv(null, 'pe-lora-editor');
+        this.rows = createDiv(null, 'pe-lora-rows');
+        this.adder = document.createElement('select');
+        this.adder.className = 'auto-dropdown pe-lora-add';
+        this.adder.addEventListener('focus', () => this.fillAdder());
+        this.adder.addEventListener('change', () => {
+            if (this.adder.value) {
+                this.write([...this.read(), { name: this.adder.value, strength: 1 }]);
+            }
+            this.adder.value = '';
+        });
+        editor.appendChild(this.rows);
+        editor.appendChild(this.adder);
+        box.insertAdjacentElement('afterend', editor);
+        this.box = box;
+        // Presets, image metadata reuse and parameter resets all set the text box and trigger 'change'.
+        box.addEventListener('change', () => this.render());
+        this.fillAdder();
+        this.render();
+    }
+
+    /** Parses the text box ('name:strength,name:strength') into a list of {name, strength}. */
+    read() {
+        let result = [];
+        for (let entry of this.box.value.split(',')) {
+            entry = entry.trim();
+            if (!entry) {
+                continue;
+            }
+            let colon = entry.lastIndexOf(':');
+            let strength = colon < 0 ? 1 : parseFloat(entry.substring(colon + 1));
+            result.push({ name: colon < 0 ? entry : entry.substring(0, colon).trim(), strength: isNaN(strength) ? 1 : strength });
+        }
+        return result;
+    }
+
+    /** Stores the list in the text box, and lets Swarm save it like any parameter. */
+    write(loras) {
+        this.box.value = loras.map(l => `${l.name}:${l.strength}`).join(',');
+        triggerChangeFor(this.box);
+    }
+
+    /** Lists the available LoRAs in the add dropdown, from Swarm's own LoRA parameter. Only rebuilt when that list changed (eg after a model refresh). */
+    fillAdder() {
+        let names = gen_param_types.find(p => p.id == 'loras')?.values || [];
+        let key = names.join('\n');
+        if (this.adder.dataset.names == key && this.adder.options.length) {
+            return;
+        }
+        this.adder.dataset.names = key;
+        this.adder.innerHTML = '<option value="">Add LoRA...</option>';
+        for (let name of names) {
+            let option = document.createElement('option');
+            option.value = name;
+            option.textContent = name;
+            this.adder.appendChild(option);
+        }
+    }
+
+    /** Rebuilds the rows from the text box. */
+    render() {
+        let loras = this.read();
+        this.rows.innerHTML = '';
+        for (let i = 0; i < loras.length; i++) {
+            let row = createDiv(null, 'pe-lora-row');
+            let name = document.createElement('span');
+            name.className = 'pe-lora-name';
+            name.textContent = loras[i].name;
+            name.title = loras[i].name;
+            let strength = document.createElement('input');
+            strength.type = 'number';
+            strength.className = 'auto-number pe-lora-strength';
+            strength.step = '0.05';
+            strength.value = loras[i].strength;
+            strength.title = 'Strength';
+            strength.addEventListener('change', () => {
+                let value = parseFloat(strength.value);
+                loras[i].strength = isNaN(value) ? 1 : value;
+                this.write(loras);
+            });
+            let remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'basic-button pe-lora-remove';
+            remove.innerText = '✕';
+            remove.title = 'Remove this LoRA';
+            remove.addEventListener('click', () => {
+                loras.splice(i, 1);
+                this.write(loras);
+            });
+            row.appendChild(name);
+            row.appendChild(strength);
+            row.appendChild(remove);
+            this.rows.appendChild(row);
+        }
+    }
+}
+
+promptEnhancerLoras = new PromptEnhancerLoras();
+
 /** Prompt Enhancer: button at the top-left of the prompt box, that enhances the prompt in place without generating an image.
  * (Magic Prompt's buttons sit centered on the same edge, and the token count on the right.) */
 class PromptEnhancerButton {

@@ -1,7 +1,11 @@
-/* Right-align the Prompt Enhancer dropdowns, with the Edit button after the system prompt one. */
-.auto-dropdown-box select[data-param_id="pesystemprompt"],
+/* Right-align the encoder type dropdown, which shares its line with the toggle. */
 .auto-dropdown-box select[data-param_id="peencodertype"] {
     margin-left: auto;
+}
+/* The system prompt dropdown starts at the left edge like the other dropdowns, and fills the line up to the Edit button. */
+.auto-dropdown-box select[data-param_id="pesystemprompt"] {
+    flex: 1 1 0;
+    min-width: 0;
 }
 .pe-sysprompt-edit-button {
     margin-left: 0.3rem;
@@ -37,6 +41,63 @@
     flex: 1;
     min-height: 0;
     resize: none;
+}
+
+/* '[PE] LoRAs' list editor: under the parameter name, one row per LoRA (name, strength, remove), then the add dropdown. */
+.pe-lora-box {
+    flex-wrap: wrap;
+}
+/* min-width: 0 all the way down, so long LoRA names shrink with the parameter column instead of widening it. */
+.pe-lora-editor {
+    flex-basis: 100%;
+    min-width: 0;
+    max-width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+.pe-lora-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 0;
+}
+.pe-lora-row {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    min-width: 0;
+    padding: 0.15rem 0.3rem;
+    border: 1px solid var(--light-border);
+    border-radius: 0.5rem;
+}
+/* Cut with an ellipsis at whatever width is left, the full name is in the hover title. */
+.pe-lora-name {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.pe-lora-row .pe-lora-strength {
+    flex: 0 0 auto;
+    width: 4.5rem;
+    border: 1px solid var(--light-border);
+    border-radius: 0.3rem;
+    padding: 0 0.3rem;
+}
+.pe-lora-remove {
+    flex: 0 0 auto;
+    padding: 0 0.5rem;
+    line-height: 1.4;
+}
+/* A select is as wide as its longest option by default: bound it to the column, like the other parameter dropdowns. */
+.pe-lora-editor .pe-lora-add {
+    align-self: flex-start;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
 }
 
 /* Enhance button: top-left edge of the prompt box, clear of Magic Prompt's centered buttons and the right-side token count. */

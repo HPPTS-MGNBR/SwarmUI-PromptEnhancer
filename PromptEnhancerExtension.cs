@@ -17,15 +17,21 @@ namespace PromptEnhancer;
 /// <summary>Uses the diffusion model's own LLM text encoder (via ComfyUI's 'TextGenerate' node) to expand the prompt before it gets encoded.</summary>
 public class PromptEnhancerExtension : Extension
 {
-    /// <summary>Feature flag, auto-enabled on backends that have the 'TextGenerate' node.</summary>
+    /// <summary>Feature flag, auto-enabled on backends that have the 'TextGenerate' or 'TextGenerateV2' node.</summary>
     public const string Feature = "text_generate";
+
+    /// <summary>Feature flag for backends that have the 'LoadLoraTextEncoder' node, to apply <see cref="Loras"/> without a diffusion model input.</summary>
+    public const string LoraTextEncoderFeature = "pe_lora_text_encoder";
+
+    /// <summary>Feature flag for backends that have 'TextGenerateV2', used in place of the deprecated 'TextGenerate' when available.</summary>
+    public const string TextGenerateV2Feature = "pe_text_generate_v2";
 
     /// <summary>Value of <see cref="PromptUpsampler"/> that means "reuse the encoder the diffusion model already loads".</summary>
     public const string UseModelEncoder = "default";
 
     public static T2IParamGroup Group;
 
-    public static T2IRegisteredParam<string> PromptUpsampler, EncoderType, SystemPrompt;
+    public static T2IRegisteredParam<string> PromptUpsampler, Loras, EncoderType, SystemPrompt;
 
     public static T2IRegisteredParam<int> MaxLength, TopK;
 
@@ -90,13 +96,21 @@ public class PromptEnhancerExtension : Extension
     public override void OnInit()
     {
         LibraryFolder = $"{FilePath}Upsamplers";
+        // Either text generation node enables the extension.
         ComfyUIBackendExtension.NodeToFeatureMap["TextGenerate"] = Feature;
+        ComfyUIBackendExtension.NodeToFeatureMap["TextGenerateV2"] = Feature;
+        ComfyUIBackendExtension.NodeToFeatureMap["LoadLoraTextEncoder"] = LoraTextEncoderFeature;
         ComfyUIAPIAbstractBackend.AltCustomMetadataHandlers.Add(StoreMetadata);
         ComfyUIBackendExtension.RawObjectInfoParsers.Add(raw =>
         {
             if (ComfyUIBackendExtension.TryGetRequiredInputs(raw, "CLIPLoader", "type", out JToken types))
             {
                 ComfyEncoderTypes = [.. types.Select(t => $"{t}")];
+            }
+            // The node map only holds one feature per node, and 'TextGenerateV2' already maps to the general one.
+            if (raw.ContainsKey("TextGenerateV2"))
+            {
+                ComfyUIBackendExtension.FeaturesSupported.Add(TextGenerateV2Feature);
             }
         });
         RegisterParams();
@@ -117,17 +131,20 @@ public class PromptEnhancerExtension : Extension
         PromptUpsampler = T2IParamTypes.Register<string>(new("[PE] Prompt Upsampler", "Which LLM generates the enhanced prompt.\n'default' reuses the encoder the selected diffusion model already loads, at no extra VRAM cost - but only works if that encoder is an LLM (Qwen, Gemma, ...).\nOtherwise pick a file from your text encoders folder.",
             UseModelEncoder, Group: Group, FeatureFlag: Feature, OrderPriority: 1, Permission: Permissions.ModelParams, GetValues: EncoderValues
             ));
+        Loras = T2IParamTypes.Register<string>(new("[PE] LoRAs", "LoRAs applied to the prompt upsampler only (eg Ideogram 4's 'Magic Prompt' LoRA), never to the text encoder that encodes the prompt for the diffusion model.\nPick a LoRA to add it to the list, each one with its own strength.\nStored as 'name:strength,name:strength'.",
+            "", IgnoreIf: "", Group: Group, FeatureFlag: Feature, OrderPriority: 1.5, Permission: Permissions.ModelParams
+            ));
         SystemPrompt = T2IParamTypes.Register<string>(new("[PE] System Prompt", "Which system prompt instructs the prompt upsampler on how to rewrite your prompt.\n'None' sends your prompt through the LLM's own default template.\nUse the 'Edit' button to manage your system prompts.",
             DefaultSystemPrompt, Group: Group, FeatureFlag: Feature, OrderPriority: 2, GetValues: session => ["None", .. SystemPromptsFor(session?.User).Keys.OrderBy(k => k.ToLowerFast())]
             ));
-        PromptImages = T2IParamTypes.Register<bool>(new("[PE] Use Prompt Images", "Also show the images attached to your prompt to the prompt upsampler, so it can describe and build on them.\nOnly works with vision-capable LLMs (Qwen3-VL, Gemma 3/4, ...).\nFollows the 'Text Encoded Image' setting for image sizing.",
+        PromptImages = T2IParamTypes.Register<bool>(new("[PE] Use Prompt Images", "Also show the images attached to your prompt to the prompt upsampler, so it can describe and build on them.\nOnly works with vision-capable LLMs (Qwen3-VL, Gemma 3/4, ...).\nFollows the 'Text Encoded Image' setting for image sizing, except 'None', which is treated as 'Automatic' here.",
             "false", Group: Group, FeatureFlag: Feature, OrderPriority: 3
             ));
         EncoderType = T2IParamTypes.Register<string>(new("[PE] Encoder Type", "Which ComfyUI text encoder type to load an explicitly chosen prompt upsampler as.\nLeave off to use the same type the diffusion model loads its own text encoder with.",
             "stable_diffusion", Group: Group, FeatureFlag: Feature, OrderPriority: 4, IsAdvanced: true, Toggleable: true, GetValues: _ => ComfyEncoderTypes
             ));
         MaxLength = T2IParamTypes.Register<int>(new("[PE] Max Length", "Maximum length in tokens of the enhanced prompt.",
-            "1024", Min: 1, Max: 32768, Group: Group, FeatureFlag: Feature, OrderPriority: 5, IsAdvanced: true
+            "4096", Min: 1, Max: 32768, Group: Group, FeatureFlag: Feature, OrderPriority: 5, IsAdvanced: true
             ));
         Temperature = T2IParamTypes.Register<double>(new("[PE] Temperature", "Sampling temperature. Higher is more creative and less predictable.",
             "0.7", Min: 0.01, Max: 2, Step: 0.05, Group: Group, FeatureFlag: Feature, OrderPriority: 6, IsAdvanced: true
@@ -444,8 +461,13 @@ public class PromptEnhancerExtension : Extension
     }
 
     /// <summary>Everything a 'TextGenerate' node needs beyond the prompt itself, resolved once per generation.
-    /// <see cref="Clip"/> is an explicitly chosen encoder, or null to use the diffusion model's own encoder as each prompt's encode node gets it.</summary>
-    public record class Setup(JArray Clip, JObject Inputs);
+    /// <see cref="Clip"/> is an explicitly chosen encoder, or null to use the diffusion model's own encoder as each prompt's encode node gets it.
+    /// <see cref="Loras"/> are applied to whichever encoder each 'TextGenerate' node uses.</summary>
+    public record class Setup(JArray Clip, JObject Inputs, List<(T2IModel Lora, double Strength)> Loras)
+    {
+        /// <summary>Encoders with <see cref="Loras"/> applied, by the encoder output they patch, so each one is only patched once.</summary>
+        public Dictionary<string, JArray> PatchedClips = [];
+    }
 
     /// <summary>Enhances the global prompt wherever it got encoded, and optionally every sub-prompt, each as its own independent generation.
     /// Sections that Swarm appends to the global prompt for a given stage (&lt;base&gt;, &lt;refiner&gt;, ...) are kept separate from it: the global prompt is enhanced once and reused, the section is appended after.</summary>
@@ -526,6 +548,12 @@ public class PromptEnhancerExtension : Extension
     /// Only the letters of a metadata name are kept when Swarm builds output paths, which the sub-prompt letters keep distinct.</summary>
     static bool StoreMetadata(T2IParamInput input, string key, string value)
     {
+        // ComfyUI streams the text being generated on the same websocket channel, as the node ID directly followed by the text so far.
+        // Swarm reads that as 'key:value' metadata wherever the text has a colon (eg 'custom_110instruction_caption' for JSON), so drop what our own nodes stream.
+        if (TimedNodes.TryGetValue(input, out HashSet<string> nodeIds) && nodeIds.Any(id => key.StartsWith(id)))
+        {
+            return true;
+        }
         System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(key, "^enhanced_(prompt|subprompt_([a-z]+))(_thinking)?$");
         if (!match.Success)
         {
@@ -661,7 +689,7 @@ public class PromptEnhancerExtension : Extension
         // Inputs nested in the dynamic 'sampling_mode' combo are addressed by their full path in the API format.
         JObject inputs = new()
         {
-            ["max_length"] = g.UserInput.Get(MaxLength, 1024),
+            ["max_length"] = g.UserInput.Get(MaxLength, 4096),
             ["sampling_mode"] = "on",
             ["sampling_mode.temperature"] = g.UserInput.Get(Temperature, 0.7),
             ["sampling_mode.top_k"] = g.UserInput.Get(TopK, 64),
@@ -672,9 +700,27 @@ public class PromptEnhancerExtension : Extension
             ["thinking"] = g.UserInput.Get(Thinking, false),
             ["use_default_template"] = true
         };
-        if (g.UserInput.Get(PromptImages, false) && PromptImageBatch(g) is JArray images)
+        bool v2 = g.Features.Contains(TextGenerateV2Feature);
+        if (v2)
         {
-            inputs["image"] = images;
+            inputs["sampling_mode.presence_penalty"] = 0.0;
+        }
+        if (g.UserInput.Get(PromptImages, false))
+        {
+            List<JArray> images = LoadPromptImages(g);
+            if (v2)
+            {
+                // One autogrow input per image, so each keeps its own size.
+                for (int i = 0; i < images.Count && i < MaxV2Images; i++)
+                {
+                    inputs[$"images.image{i + 1}"] = images[i];
+                }
+            }
+            else if (images.Any())
+            {
+                // The old node takes a single batch.
+                inputs["image"] = images.Skip(1).Aggregate(images[0], (batch, image) => new JArray(g.CreateNode("ImageBatch", new JObject() { ["image1"] = batch, ["image2"] = image }), 0));
+            }
         }
         // The encoder's tokenizer swaps this in for its own system turn, keeping its native chat template (and so thinking mode and image tokens) intact.
         if (system is not null)
@@ -682,18 +728,115 @@ public class PromptEnhancerExtension : Extension
             string systemNode = g.CreateNode("PrimitiveStringMultiline", new JObject() { ["value"] = system });
             inputs["system_prompt"] = new JArray(systemNode, 0);
         }
-        return new(clip, inputs);
+        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, "")));
     }
 
-    /// <summary>Loads all the prompt images as one image batch, sized the same way Swarm sizes images it feeds to text encoders. Null if there are none.</summary>
-    static JArray PromptImageBatch(WorkflowGenerator g)
+    /// <summary>Parses a '[PE] LoRAs' value ('name:strength,name:strength') into the LoRA models it names. A missing strength means 1, a zero one skips the LoRA.</summary>
+    static List<(T2IModel, double)> ParseLoras(string raw)
     {
-        JArray batch = null;
-        for (int i = 0; g.GetPromptImage(true, true, i) is JArray image; i++)
+        T2IModelHandler handler = Program.T2IModelSets["LoRA"];
+        List<(T2IModel, double)> result = [];
+        foreach (string entry in raw.SplitFast(',').Select(e => e.Trim()).Where(e => e != ""))
         {
-            batch = batch is null ? image : new JArray(g.CreateNode("ImageBatch", new JObject() { ["image1"] = batch, ["image2"] = image }), 0);
+            // The strength is after the last colon, so a colon in the name itself is fine.
+            int colon = entry.LastIndexOf(':');
+            string name = colon < 0 ? entry : entry[..colon].Trim();
+            double strength = 1;
+            if (colon >= 0 && !double.TryParse(entry[(colon + 1)..].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out strength))
+            {
+                throw new SwarmUserErrorException($"Prompt Enhancer: invalid strength for LoRA '{name}'.");
+            }
+            if (!handler.Models.TryGetValue($"{name}.safetensors", out T2IModel lora) && !handler.Models.TryGetValue(name, out lora))
+            {
+                throw new SwarmUserErrorException($"Prompt Enhancer: LoRA '{name}' not found.");
+            }
+            if (strength != 0)
+            {
+                result.Add((lora, strength));
+            }
         }
-        return batch;
+        return result;
+    }
+
+    /// <summary>Most rows a 'LoadLoraTextEncoder' node takes.</summary>
+    const int MaxLorasPerNode = 20;
+
+    /// <summary>Applies the setup's LoRAs to a text encoder output, for text generation only: the encode nodes keep the encoder as it was.
+    /// Uses 'LoadLoraTextEncoder' when the backend has it, else a 'LoraLoader' chain fed the current diffusion model at strength 0, of which only the encoder output is used.</summary>
+    static JArray ApplyLoras(WorkflowGenerator g, Setup setup, JArray clip)
+    {
+        if (!setup.Loras.Any())
+        {
+            return clip;
+        }
+        string key = $"{clip[0]}/{clip[1]}";
+        if (setup.PatchedClips.TryGetValue(key, out JArray patched))
+        {
+            return patched;
+        }
+        patched = clip;
+        if (g.Features.Contains(LoraTextEncoderFeature))
+        {
+            for (int start = 0; start < setup.Loras.Count; start += MaxLorasPerNode)
+            {
+                JObject inputs = new() { ["clip"] = patched.DeepClone() };
+                for (int i = 0; i < MaxLorasPerNode && start + i < setup.Loras.Count; i++)
+                {
+                    (T2IModel lora, double strength) = setup.Loras[start + i];
+                    inputs[$"loras.{i}.lora_name"] = lora.ToString(g.ModelFolderFormat);
+                    inputs[$"loras.{i}.strength"] = strength;
+                    inputs[$"loras.{i}.enabled"] = true;
+                }
+                patched = [g.CreateNode("LoadLoraTextEncoder", inputs), 0];
+            }
+        }
+        else
+        {
+            foreach ((T2IModel lora, double strength) in setup.Loras)
+            {
+                string loader = g.CreateNode("LoraLoader", new JObject()
+                {
+                    ["model"] = g.CurrentModel.Path.DeepClone(),
+                    ["clip"] = patched.DeepClone(),
+                    ["lora_name"] = lora.ToString(g.ModelFolderFormat),
+                    ["strength_model"] = 0,
+                    ["strength_clip"] = strength
+                });
+                patched = [loader, 1];
+            }
+        }
+        setup.PatchedClips[key] = patched;
+        return patched;
+    }
+
+    /// <summary>Most image inputs 'TextGenerateV2' has ('images.image1' to 'images.image50').</summary>
+    const int MaxV2Images = 50;
+
+    /// <summary>Loads all the prompt images, sized the same way Swarm sizes images it feeds to text encoders.
+    /// 'Text Encoded Image' set to 'None' only keeps the images from the diffusion model's encoder: asking for prompt images here overrides it, with the automatic sizing.</summary>
+    static List<JArray> LoadPromptImages(WorkflowGenerator g)
+    {
+        bool bypassNone = g.UserInput.Get(ComfyUIBackendExtension.TextEncodedImage, "auto") == "none";
+        if (bypassNone)
+        {
+            g.UserInput.Remove(ComfyUIBackendExtension.TextEncodedImage);
+        }
+        try
+        {
+            List<JArray> images = [];
+            for (int i = 0; g.GetPromptImage(true, true, i) is JArray image; i++)
+            {
+                images.Add(image);
+            }
+            return images;
+        }
+        finally
+        {
+            if (bypassNone)
+            {
+                g.UserInput.Set(ComfyUIBackendExtension.TextEncodedImage, "none");
+            }
+        }
     }
 
     /// <summary>Creates a 'TextGenerate' node for one prompt, plus metadata nodes so the user can see what came out of it.</summary>
@@ -710,10 +853,11 @@ public class PromptEnhancerExtension : Extension
                 throw new SwarmUserErrorException("Prompt Enhancer: the selected model's text encoder is not an LLM and cannot generate text. Pick an explicit LLM in '[PE] Prompt Upsampler'.");
             }
         }
+        clip = ApplyLoras(g, setup, clip);
         JObject inputs = (JObject)setup.Inputs.DeepClone();
         inputs["clip"] = clip.DeepClone();
         inputs["prompt"] = userPrompt;
-        string gen = g.CreateNode("TextGenerate", inputs);
+        string gen = g.CreateNode(g.Features.Contains(TextGenerateV2Feature) ? "TextGenerateV2" : "TextGenerate", inputs);
         SaveMetadata(g, metaKey, [gen, 0]);
         if (inputs.Value<bool>("thinking"))
         {
