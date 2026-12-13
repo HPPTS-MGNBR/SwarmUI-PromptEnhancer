@@ -366,10 +366,42 @@ class PromptEnhancerButton {
         if (!data.interrupted) {
             this.box.value = data.prompt;
             triggerChangeFor(this.box);
+            if (data.params) {
+                this.setParams(data.params);
+            }
         }
         if (data.parser_warnings) {
             let rect = this.button.getBoundingClientRect();
             doNoticePopover(data.parser_warnings.join('\n'), 'notice-pop-red', rect.left, rect.bottom);
+        }
+    }
+
+    /** Sets generate tab parameters to the given values by ID (a music model's style, BPM, duration, ...), turning on their group and their own toggle as needed, the same way reusing an image's parameters does. */
+    setParams(params) {
+        for (let id of Object.keys(params)) {
+            let param = gen_param_types.find(p => p.id == id);
+            let elem = document.getElementById(`input_${id}`);
+            if (!param || !elem) {
+                continue;
+            }
+            let group = param.group;
+            while (group) {
+                if (group.toggles) {
+                    let toggle = getRequiredElementById(`input_group_content_${group.id}_toggle`);
+                    if (!toggle.checked) {
+                        toggle.click();
+                    }
+                }
+                group = group.parent;
+            }
+            if (param.toggleable) {
+                let toggle = getRequiredElementById(`input_${id}_toggle`);
+                if (!toggle.checked) {
+                    toggle.checked = true;
+                    doToggleEnable(elem.id);
+                }
+            }
+            setDirectParamValue(param, params[id]);
         }
     }
 

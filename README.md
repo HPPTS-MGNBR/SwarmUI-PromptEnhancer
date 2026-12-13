@@ -128,8 +128,42 @@ as of oct. 2026, ping me on Swarm discord if you find others.
 
 ### Music
 
+For music models (Ace Step 1.5, MiniMax Music 3, YuE2), write what you want in the prompt, as loosely or as precisely
+as you like: the LLM writes everything the model takes. **The system prompt must make it answer with a single JSON
+object.**
+
+Example of the JSON expected by AceStep-1.5 family, newer models are usually simpler:
+```json
+{
+  "caption": "style, instruments, voice, mood, production...",
+  "lyrics": "[Verse 1]\nfirst line\nsecond line\n\n[Chorus]\n...",
+  "duration": 180,
+  "bpm": 96,
+  "keyscale": "E minor",
+  "timesignature": "4",
+  "language": "en"
+}
+```
+
+Each model only uses the keys it has an input for:
+- `caption` goes where `Text2Audio Style` would.
+- `lyrics` where the prompt would.
+- `duration` is the song length (a max for MiniMax Music 3 and YuE2)-
+- `bpm`, `keyscale`, `timesignature`, `language` are Ace Step 1.5 only, with fallbacks if the LLM output is incorrect.
+
+When `Text2Audio Duration` is set, `Audio duration: N seconds.` is added after the prompt and that duration is kept, the LLM's is ignored.
+
+During generation the JSON is saved as `Enhanced Prompt`, and every value the model got is saved as its own parameter, so `Reuse Parameters` restores them; 
+The user input is kept as `Pre-Enhancement Prompt`. 
+With `✨ PE Enhance`, the lyrics replace the prompt and the other values are set in the **Text To Audio** group (which gets turned on), the caption going to `Text2Audio Style`.
+
+
 | Release date | Model | Lab | system prompt | recommended upsampler model | Notes |
 |--------------|-------|-----|---------------|-----------------------------|-------|
+| 2026-02 | Ace Step 1.5 (XL)| ACE Music (ex StepFun) | [Ace-Step-1.5](Upsamplers/Ace-Step-1.5.md) | / | |
+| 2026-08 | MiniMax Music 3 | MiniMax | [MiniMax-Music-3](Upsamplers/MiniMax-Music-3.md) | / | [official skill](https://github.com/MiniMax-AI/MiniMax-Music3/tree/main/skills/music-caption-rewriter) converted to a system prompt) |
+| 2026-09 | YuE2 | Multimodal Art Projection | [YuE2](Upsamplers/YuE2.md) | / | |
+| 2026-12 | Ace Music v1 Flash | ACE Music | [Ace-Music-v1-Flash](Upsamplers/Ace-Music-v1-Flash.md) | / | not supported by SwarmUI yet |
 
 ## Notes
 

@@ -112,6 +112,11 @@ public class PromptEnhancerExtension : Extension
             {
                 ComfyUIBackendExtension.FeaturesSupported.Add(TextGenerateV2Feature);
             }
+            // Music models need several core nodes at once.
+            if (MusicNodes.All(raw.ContainsKey))
+            {
+                ComfyUIBackendExtension.FeaturesSupported.Add(MusicNodesFeature);
+            }
         });
         RegisterParams();
         T2IPromptHandling.PromptTagProcessors[IgnoreTag] = ProcessIgnoreTag;
@@ -412,11 +417,43 @@ public class PromptEnhancerExtension : Extension
             input.Set(SystemPrompt, DefaultSystemPrompt);
         }
         string enhanced = await RunStandalone(input, resolved, socket);
+        JObject musicParams = null;
+        if (enhanced is not null && MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input) is MusicField[] music)
+        {
+            (enhanced, musicParams) = ReadMusic(input, music, enhanced);
+        }
         if (enhanced is not null)
         {
             enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
         }
-        return PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
+        JObject response = PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
+        if (musicParams is not null)
+        {
+            response["params"] = musicParams;
+        }
+        return response;
+    }
+
+    /// <summary>Splits a music model's JSON, for the 'Enhance' button: the lyrics become the prompt, every other valid value is returned by parameter ID for the page to set (the caption as 'Text2Audio Style').
+    /// The duration is left out when the user set one, as a generation would. Invalid values are left out too, so their parameter keeps its value.</summary>
+    static (string Lyrics, JObject Params) ReadMusic(T2IParamInput input, MusicField[] fields, string text)
+    {
+        JObject json = FirstJsonObject(text);
+        string lyrics = json is null ? null : CheckedMusicValue(JsonText(json, "lyrics"), fields.First(f => f.Key == "lyrics"));
+        if (lyrics is null)
+        {
+            throw new SwarmUserErrorException("The prompt upsampler did not return a JSON object with 'lyrics', check that the system prompt is made for this music model.");
+        }
+        bool userDuration = input.TryGet(T2IParamTypes.Text2AudioDuration, out double _);
+        JObject values = new();
+        foreach (MusicField field in fields.Where(f => f.Key != "lyrics" && !(userDuration && f.ParamID == T2IParamTypes.Text2AudioDuration.Type.ID)))
+        {
+            if (CheckedMusicValue(JsonText(json, field.Key), field) is string value)
+            {
+                values[field.ParamID] = value;
+            }
+        }
+        return (lyrics, values);
     }
 
     /// <summary>Describes an image as a prompt, for the 'PE Caption' image button.
@@ -525,7 +562,7 @@ public class PromptEnhancerExtension : Extension
         /// <summary>Encoders with <see cref="Loras"/> applied, by the encoder output they patch, so each one is only patched once.</summary>
         public Dictionary<string, JArray> PatchedClips = [];
 
-        /// <summary>Line added after each prompt to enhance, giving the video duration of a video generation (see <see cref="VideoDurationNote"/>). Null for none.</summary>
+        /// <summary>Line added after each prompt to enhance, giving the duration of a video generation (see <see cref="VideoDurationNote"/>) or the duration set for a music model (see <see cref="AudioDurationNote"/>). Null for none.</summary>
         public string DurationNote;
     }
 
@@ -540,6 +577,13 @@ public class PromptEnhancerExtension : Extension
         }
         PromptRegion regions = new(g.UserInput.Get(T2IParamTypes.Prompt, ""));
         string global = regions.GlobalPrompt.Trim();
+        if (MusicFieldsFor(g.CurrentCompat(), g.UserInput) is MusicField[] music)
+        {
+            // Sub-prompts mean nothing to a music model, but reading the setting keeps it out of the 'unused_parameters' metadata, so reusing the parameters restores it.
+            g.UserInput.Get(SubPrompts, false);
+            ApplyMusic(g, music, global);
+            return;
+        }
         HashSet<string> suffixes = NonEmpty([regions.BasePrompt, regions.RefinerPrompt, regions.PixelDecoderPrompt]);
         HashSet<string> subPrompts = g.UserInput.Get(SubPrompts, false)
             ? NonEmpty([.. regions.Parts.Where(p => p.Type != PromptRegion.PartType.ClearSegment).Select(p => p.Prompt), regions.BackgroundPrompt, regions.VideoPrompt, regions.VideoSwapPrompt, .. suffixes])
@@ -618,6 +662,9 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Metadata name of the enhanced main prompt.</summary>
     public const string EnhancedPromptMeta = "Enhanced Prompt";
 
+    /// <summary>Metadata name of the user's prompt for a music model, whose saved prompt is replaced by the lyrics the upsampler wrote.</summary>
+    public const string PreEnhancementPromptMeta = "Pre-Enhancement Prompt";
+
     /// <summary>Metadata name of the total text generation time.</summary>
     public const string EnhancementTimeMeta = "Enhancement Time";
 
@@ -631,6 +678,11 @@ public class PromptEnhancerExtension : Extension
         {
             return true;
         }
+        if (key.StartsWith(MusicMetaPrefix))
+        {
+            StoreMusicValue(input, key[MusicMetaPrefix.Length..], value);
+            return true;
+        }
         System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(key, "^enhanced_(prompt|subprompt_([a-z]+))(_thinking)?$");
         if (!match.Success)
         {
@@ -639,6 +691,21 @@ public class PromptEnhancerExtension : Extension
         string name = match.Groups[2].Success ? $"Enhanced Sub-Prompt {match.Groups[2].Value.ToUpperInvariant()}" : EnhancedPromptMeta;
         input.ExtraMeta[match.Groups[3].Success ? $"{name} Thinking" : name] = value.Trim();
         return true;
+    }
+
+    /// <summary>Sets a music field sent back from the workflow as the generation's own parameter ('Text2Audio Style', 'Text2Audio BPM', ...), checked the same way the workflow did, so it's the value the model got.
+    /// It is then saved with the generation's parameters, marked used, and 'Reuse Parameters' restores it.
+    /// The lyrics replace the prompt, the user's request having been kept under <see cref="PreEnhancementPromptMeta"/> when the workflow was built (see ApplyMusic).</summary>
+    static void StoreMusicValue(T2IParamInput input, string key, string text)
+    {
+        if (MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input)?.FirstOrDefault(f => f.Key == key) is not MusicField field
+            || !T2IParamTypes.TryGetType(field.ParamID, out T2IParamType type, input))
+        {
+            return;
+        }
+        string value = CheckedMusicValue(text, field) ?? field.Fallback;
+        input.Set(type, field.Pattern is null && field.Range is null ? value.Trim() : value);
+        input.ParamsQueried.Add(type.ID);
     }
 
     /// <summary>The 'TextGenerate' node IDs being timed for each generation request, so rebuilding a workflow for the same request doesn't wrap its backend data handler twice.</summary>
@@ -805,7 +872,7 @@ public class PromptEnhancerExtension : Extension
             string systemNode = g.CreateNode("PrimitiveStringMultiline", new JObject() { ["value"] = system });
             inputs["system_prompt"] = new JArray(systemNode, 0);
         }
-        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, ""))) { DurationNote = VideoDurationNote(g) };
+        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, ""))) { DurationNote = VideoDurationNote(g) ?? AudioDurationNote(g) };
     }
 
     /// <summary>Parses a '[PE] LoRAs' value ('name:strength,name:strength') into the LoRA models it names. A missing strength means 1, a zero one skips the LoRA.</summary>
@@ -989,6 +1056,208 @@ public class PromptEnhancerExtension : Extension
         // The text-to-video FPS also applies the model's own default when 'Video FPS' isn't set.
         int fps = imageToVideo ? g.UserInput.Get(T2IParamTypes.VideoFPS, 24) : g.Text2VideoFPS();
         return $"Video duration: {(frames.Value / (double)fps).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} seconds.";
+    }
+
+    /// <summary>Line added after the prompt to enhance for a music model, when 'Text2Audio Duration' is set: the upsampler then writes as much song as fits, and its own duration is not used. Null otherwise.</summary>
+    static string AudioDurationNote(WorkflowGenerator g)
+    {
+        if (!g.IsAudioModel() || !g.UserInput.TryGet(T2IParamTypes.Text2AudioDuration, out double seconds))
+        {
+            return null;
+        }
+        return $"Audio duration: {seconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} seconds.";
+    }
+
+    /// <summary>A value of the JSON object the prompt upsampler writes for a music model, and the node inputs it goes to.
+    /// Free text unless it has a <see cref="Pattern"/> it must fully match, or a <see cref="Range"/> (then it must be a number, clamped to the range). A missing or invalid value is replaced by <see cref="Fallback"/>.</summary>
+    public record class MusicField(string Key, string ParamID, (string Node, string Input)[] Targets)
+    {
+        /// <summary>Regex a valid value fully matches, null for free text or a number.</summary>
+        public string Pattern;
+
+        /// <summary>Range a number gets clamped to, null for a text value.</summary>
+        public (double Min, double Max)? Range;
+
+        /// <summary>If true, a number is rounded down to an integer.</summary>
+        public bool Integer;
+
+        /// <summary>Value used when the upsampler's is missing or invalid: the one Swarm itself would send.</summary>
+        public string Fallback;
+    }
+
+    /// <summary>What a valid number looks like, as the upsampler writes it.</summary>
+    const string NumberPattern = @"\s*\d+(\.\d+)?\s*";
+
+    /// <summary>Feature flag for backends that have every core ComfyUI node the music fields are extracted and checked with (<see cref="MusicNodes"/>).</summary>
+    public const string MusicNodesFeature = "pe_music_nodes";
+
+    static readonly string[] MusicNodes = ["JsonExtractString", "RegexMatch", "PrimitiveString", "ComfySwitchNode", "GetItemFromList", "ComfyNumberConvert", "ComfyMathExpression"];
+
+    /// <summary>The JSON values a music model takes, and where each goes. Null for any other model.
+    /// The keys are the same for every model ('caption', 'lyrics', 'duration', 'bpm', 'keyscale', 'timesignature', 'language'), each model only reads those it has an input for.
+    /// Choice patterns are the values Swarm's own parameters offer, so the 'Enhance' button can set them.</summary>
+    static MusicField[] MusicFieldsFor(T2IModelCompatClass compat, T2IParamInput input)
+    {
+        string style = T2IParamTypes.Text2AudioStyle.Type.ID, prompt = T2IParamTypes.Prompt.Type.ID, duration = T2IParamTypes.Text2AudioDuration.Type.ID;
+        if (compat == T2IModelClassSorter.CompatAceStep15)
+        {
+            const string encode = "TextEncodeAceStepAudio1.5";
+            return [
+                new("caption", style, [(encode, "tags")]),
+                new("lyrics", prompt, [(encode, "lyrics")]),
+                new("duration", duration, [(encode, "duration"), ("EmptyAceStep1.5LatentAudio", "seconds")]) { Range = (15, 600), Fallback = "120" },
+                new("bpm", T2IParamTypes.Text2AudioBPM.Type.ID, [(encode, "bpm")]) { Range = (10, 300), Integer = true, Fallback = $"{input.Get(T2IParamTypes.Text2AudioBPM, 120)}" },
+                new("timesignature", T2IParamTypes.Text2AudioTimeSignature.Type.ID, [(encode, "timesignature")]) { Pattern = "2|3|4|6", Fallback = input.Get(T2IParamTypes.Text2AudioTimeSignature, "4") },
+                new("language", T2IParamTypes.Text2AudioLanguage.Type.ID, [(encode, "language")]) { Pattern = "en|ja|zh|es|de|fr|pt|ru|it|nl|pl|tr|vi|cs|fa|id|ko|uk|hu|ar|sv|ro|el", Fallback = input.Get(T2IParamTypes.Text2AudioLanguage, "en") },
+                new("keyscale", T2IParamTypes.Text2AudioKeyScale.Type.ID, [(encode, "keyscale")]) { Pattern = "(C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B) (major|minor)", Fallback = input.Get(T2IParamTypes.Text2AudioKeyScale, "E minor") }
+            ];
+        }
+        if (compat == T2IModelClassSorter.CompatMiniMaxMusic3)
+        {
+            // Its empty latent already takes its length from the encoder's 'seconds' output.
+            const string encode = "MiniMaxMusic3TextEncode";
+            return [
+                new("caption", style, [(encode, "caption")]),
+                new("lyrics", prompt, [(encode, "lyrics")]),
+                new("duration", duration, [(encode, "max_duration")]) { Range = (15, 360), Fallback = "120" }
+            ];
+        }
+        if (compat == T2IModelClassSorter.CompatYue2)
+        {
+            // Same: its empty latent follows 'YuE2GenerateMusic'.
+            const string plan = "YuE2GenerateABC", music = "YuE2GenerateMusic";
+            return [
+                new("caption", style, [(plan, "style"), (music, "style")]),
+                new("lyrics", prompt, [(plan, "lyrics"), (music, "lyrics")]),
+                new("duration", duration, [(music, "max_duration")]) { Range = (15, 900), Fallback = "300" }
+            ];
+        }
+        return null;
+    }
+
+    /// <summary>Music models: the prompt upsampler writes a JSON object of the model's values (see <see cref="MusicFieldsFor"/>), each extracted and checked in the workflow, then linked to its node inputs.
+    /// Only the encode nodes whose lyrics are the global prompt are changed, never a negative one. 'Text2Audio Style' is replaced by the upsampler's caption, and its duration is only used when 'Text2Audio Duration' isn't set.
+    /// The whole global prompt is enhanced at once, sections and sub-prompts mean nothing to a music model.</summary>
+    static void ApplyMusic(WorkflowGenerator g, MusicField[] fields, string global)
+    {
+        List<string> ignored = IgnoredTexts.TryGetValue(g.UserInput, out List<string> ignoredTexts) ? ignoredTexts : [];
+        string visible = SplitIgnored(global, ignored).Visible;
+        HashSet<string> classes = [.. fields.SelectMany(f => f.Targets.Select(t => t.Node))];
+        bool isTarget(JObject node) => classes.Contains($"{node["class_type"]}") && node["inputs"] is JObject inputs
+            && (!inputs.ContainsKey("lyrics") || (inputs["lyrics"] is JValue { Type: JTokenType.String } lyrics && $"{lyrics}".Trim() == global));
+        List<JObject> targets = [.. g.Workflow.Values().OfType<JObject>().Where(isTarget)];
+        JObject encoder = targets.FirstOrDefault(n => n["inputs"]["lyrics"] is not null);
+        if (visible == "" || encoder is null)
+        {
+            return;
+        }
+        if (!g.Features.Contains(MusicNodesFeature))
+        {
+            throw new SwarmUserErrorException($"Prompt Enhancer: music models need ComfyUI's {MusicNodes.Select(n => $"'{n}'").JoinString(", ")} nodes, update ComfyUI.");
+        }
+        JArray clip = encoder["inputs"]["clip"] as JArray;
+        JArray json = Enhance(g, Prepare(g, clip), visible, "enhanced_prompt", clip);
+        SaveMetadata(g, "enhanced_prompt", json);
+        // The saved prompt becomes the lyrics the model got (see StoreMusicValue), so the user's own is kept apart, while it's still known for sure.
+        g.UserInput.ExtraMeta[PreEnhancementPromptMeta] = g.UserInput.Get(T2IParamTypes.Prompt, "");
+        bool userDuration = g.UserInput.TryGet(T2IParamTypes.Text2AudioDuration, out double _);
+        foreach (MusicField field in fields)
+        {
+            if (field.ParamID == T2IParamTypes.Text2AudioDuration.Type.ID && userDuration)
+            {
+                continue;
+            }
+            JArray value = MusicValue(g, json, field);
+            // Sent back to be checked again and set as the generation's own parameter (see StoreMusicValue), so reusing the parameters gives the values the model got.
+            SaveMetadata(g, $"{MusicMetaPrefix}{field.Key}", MusicText(g, json, field));
+            foreach (JObject node in targets)
+            {
+                foreach (string input in field.Targets.Where(t => t.Node == $"{node["class_type"]}").Select(t => t.Input))
+                {
+                    node["inputs"][input] = value.DeepClone();
+                }
+            }
+        }
+        TrackEnhancementTime(g.UserInput, [$"{json[0]}"]);
+    }
+
+    /// <summary>Extracts one field from the upsampler's JSON text in the workflow: 'JsonExtractString', then for a checked value 'RegexMatch' picks it or the fallback ('PrimitiveString') through 'ComfySwitchNode'.
+    /// A choice then goes through 'GetItemFromList', whose any-type output fits a model's dropdown (combo) input. A number goes through 'ComfyNumberConvert' and gets clamped by 'ComfyMathExpression'.</summary>
+    static JArray MusicValue(WorkflowGenerator g, JArray json, MusicField field)
+    {
+        JArray text = MusicText(g, json, field);
+        string pattern = field.Range is null ? field.Pattern : NumberPattern;
+        if (pattern is null)
+        {
+            return text;
+        }
+        JArray valid = [g.CreateNode("RegexMatch", new JObject()
+        {
+            ["string"] = text,
+            ["regex_pattern"] = $"^(?:{pattern})$",
+            ["case_insensitive"] = false,
+            ["multiline"] = false,
+            ["dotall"] = false
+        }), 0];
+        // A literal on the switch's inputs would be lost when the workflow is opened in the Comfy tab (they have no widget), a linked one is kept.
+        // One per field, never shared with another field that happens to have the same value (eg a BPM and a duration both at 120): the overload without input data skips the generic node reuse.
+        JArray fallback = [g.CreateNode("PrimitiveString", (_, node) => node["inputs"] = new JObject() { ["value"] = field.Fallback }), 0];
+        JArray value = [g.CreateNode("ComfySwitchNode", new JObject() { ["switch"] = valid, ["on_true"] = text, ["on_false"] = fallback }), 0];
+        if (field.Range is not { } range)
+        {
+            // The Comfy tab types the switch's output as text and refuses to link it to a dropdown (combo) input, but takes 'GetItemFromList's any-type output. The backend takes both.
+            return [g.CreateNode("GetItemFromList", new JObject() { ["list"] = value, ["index"] = 0 }), 0];
+        }
+        JArray number = [g.CreateNode("ComfyNumberConvert", new JObject() { ["value"] = value }), 0];
+        string clamp = FormattableString.Invariant($"min(max(a, {range.Min}), {range.Max})");
+        // Outputs: FLOAT, INT (rounded down).
+        return [g.CreateNode("ComfyMathExpression", new JObject() { ["expression"] = clamp, ["values.a"] = number }), field.Integer ? 1 : 0];
+    }
+
+    /// <summary>The field's raw text in the upsampler's JSON, as a workflow output ('' when missing). The same node for every call.</summary>
+    static JArray MusicText(WorkflowGenerator g, JArray json, MusicField field) => [g.CreateNode("JsonExtractString", new JObject() { ["json_string"] = json, ["key"] = field.Key }), 0];
+
+    /// <summary>Metadata key prefix of the music fields sent back from the workflow, followed by the field's JSON key.</summary>
+    const string MusicMetaPrefix = "pe_music_";
+
+    /// <summary>A value's text in the upsampler's JSON, as 'JsonExtractString' gives it. Null when missing.</summary>
+    static string JsonText(JObject json, string key) => json[key] is JValue token && token.Type != JTokenType.Null
+        ? (token.Type == JTokenType.String ? $"{token}" : token.ToString(Newtonsoft.Json.Formatting.None)) : null;
+
+    /// <summary>The same check as <see cref="MusicValue"/>, for the 'Enhance' button and the values sent back from the workflow: the checked (and clamped) value, or null when it's missing or invalid.</summary>
+    static string CheckedMusicValue(string text, MusicField field)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+        string pattern = field.Range is null ? field.Pattern : NumberPattern;
+        if (pattern is not null && !System.Text.RegularExpressions.Regex.IsMatch(text, $"^(?:{pattern})$"))
+        {
+            return null;
+        }
+        if (field.Range is not { } range)
+        {
+            return text;
+        }
+        double number = Math.Clamp(double.Parse(text.Trim(), System.Globalization.CultureInfo.InvariantCulture), range.Min, range.Max);
+        return field.Integer ? $"{(long)number}" : number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>The first JSON object in the upsampler's text (it may be wrapped in a markdown code block), as ComfyUI's 'JsonExtractString' finds it. Null if there is none.</summary>
+    static JObject FirstJsonObject(string text)
+    {
+        for (int start = text.IndexOf('{'); start >= 0; start = text.IndexOf('{', start + 1))
+        {
+            try
+            {
+                return JObject.Load(new Newtonsoft.Json.JsonTextReader(new StringReader(text[start..])));
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+            }
+        }
+        return null;
     }
 
     /// <summary>Creates a 'TextGenerate' node for one prompt, plus the metadata node for its reasoning if thinking is on.
