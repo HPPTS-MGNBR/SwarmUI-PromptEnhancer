@@ -16,7 +16,11 @@ around.
 System prompts library can be managed with the `Edit` button, some LLMs in Comfy have a weird handling of the
 chat template, so might not work with every model.
 
-`Use Prompt Images` sends the reference images of your prompt to the `Generate Text`, can be useful for Edit models.
+`Use Images` sends the reference images of your prompt to the `Generate Text`, can be useful for Edit models. It also
+sends the `Init Image` and `Video End Image` after them, for I2I, I2V or FL2V models.
+
+When using a video model, the computed duration is always added after the prompt (from `Video Frames` in i2v mode, 
+`Text2Video Frames` or the model's default in t2v mode, divided by `Video FPS`), so the LLM can fit the amount of content to it and place the last frame.
 
 `LoRAs` applies LoRAs to the prompt upsampler only (eg Ideogram 4's "Magic Prompt" LoRA), never to the text encoder
 that encodes the prompt for the diffusion model. Pick one in the dropdown to add it to the list, each row has its own
@@ -56,7 +60,7 @@ generating an image. Only the global text before the first section (`<base>`, `<
 sections are kept as-is. In that text, prompt functions (`<wildcard:>`, `<random:>`, `<var:>`, ...) are resolved first;
 `<setvar>`/`<setmacro>` are kept silenced so later sections still get their values, and tags acting on the generation
 itself (`<lora:>`, `<preset:>`, `<embed:>`, ...) are kept after the enhanced text.
-Prompt images are sent too when `Use Prompt Images` is on.
+Images are sent too when `Use Images` is on.
 
 ### Captioning
 
@@ -120,6 +124,7 @@ as of oct. 2026, ping me on Swarm discord if you find others.
 
 | Release date | Model | Lab | system prompt | recommended upsampler model | Notes |
 |--------------|-------|-----|---------------|-----------------------------|-------|
+| 2026-08 | MiniMax H3 | MiniMax | [T2VA / I2VA / FL2VA / L2VA](Upsamplers/MiniMax-H3-FL2VA.md) / [REF2VA](Upsamplers/MiniMax-H3-REF2VA.md) | **NOT** "same as diffusion model" | turn on `Use Images` for keyframes (`Init Image` / `Video End Image`) or references (prompt images) |
 
 ### Music
 

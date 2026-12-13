@@ -139,9 +139,11 @@ public class PromptEnhancerExtension : Extension
         SystemPrompt = T2IParamTypes.Register<string>(new("[PE] System Prompt", "Which system prompt instructs the prompt upsampler on how to rewrite your prompt.\n'None' sends your prompt through the LLM's own default template.\nUse the 'Edit' button to manage your system prompts.",
             DefaultSystemPrompt, Group: Group, FeatureFlag: Feature, OrderPriority: 2, GetValues: session => ["None", .. SystemPromptsFor(session?.User).Keys.OrderBy(k => k.ToLowerFast())]
             ));
-        PromptImages = T2IParamTypes.Register<bool>(new("[PE] Use Prompt Images", "Also show the images attached to your prompt to the prompt upsampler, so it can describe and build on them.\nOnly works with vision-capable LLMs (Qwen3-VL, Gemma 3/4, ...).\nFollows the 'Text Encoded Image' setting for image sizing, except 'None', which is treated as 'Automatic' here.",
+        PromptImages = T2IParamTypes.Register<bool>(new("[PE] Use Images", "Also show the images of the generation to the prompt upsampler, so it can describe and build on them: the images attached to your prompt first, then the 'Init Image' and the 'Video End Image' (the first and last frames of an image-to-video generation).\nOnly works with vision-capable LLMs (Qwen3-VL, Gemma 3/4, ...).\nFollows the 'Text Encoded Image' setting for image sizing, except 'None', which is treated as 'Automatic' here.",
             "false", Group: Group, FeatureFlag: Feature, OrderPriority: 3
             ));
+        // Was '[PE] Use Prompt Images' before it also showed the init and end images.
+        T2IParamTypes.ParameterRemaps["peusepromptimages"] = PromptImages.Type.ID;
         EncoderType = T2IParamTypes.Register<string>(new("[PE] Encoder Type", "Which ComfyUI text encoder type to load an explicitly chosen prompt upsampler as.\nLeave off to use the same type the diffusion model loads its own text encoder with.",
             "stable_diffusion", Group: Group, FeatureFlag: Feature, OrderPriority: 4, IsAdvanced: true, Toggleable: true, GetValues: _ => ComfyEncoderTypes
             ));
@@ -433,8 +435,10 @@ public class PromptEnhancerExtension : Extension
         {
             input.Set(SystemPrompt, CaptionSystemPrompt);
         }
-        // The captioned image is the only image the encoder sees, whatever is attached to the prompt box.
+        // The captioned image is the only image the encoder sees, whatever is attached to the prompt box or set as init/end image.
         input.Set(T2IParamTypes.PromptImages, [(Image)ImageFile.FromDataString(imageData)]);
+        input.Remove(T2IParamTypes.InitImage);
+        input.Remove(T2IParamTypes.VideoEndImage);
         input.Set(PromptImages, true);
         return PromptResponse(input, await RunStandalone(input, "Describe this image.", socket));
     }
@@ -520,6 +524,9 @@ public class PromptEnhancerExtension : Extension
     {
         /// <summary>Encoders with <see cref="Loras"/> applied, by the encoder output they patch, so each one is only patched once.</summary>
         public Dictionary<string, JArray> PatchedClips = [];
+
+        /// <summary>Line added after each prompt to enhance, giving the video duration of a video generation (see <see cref="VideoDurationNote"/>). Null for none.</summary>
+        public string DurationNote;
     }
 
     /// <summary>Enhances the global prompt wherever it got encoded, and optionally every sub-prompt, each as its own independent generation.
@@ -777,7 +784,7 @@ public class PromptEnhancerExtension : Extension
         }
         if (g.UserInput.Get(PromptImages, false))
         {
-            List<JArray> images = LoadPromptImages(g);
+            List<JArray> images = [.. LoadPromptImages(g), .. LoadFrameImages(g)];
             if (v2)
             {
                 // One autogrow input per image, so each keeps its own size.
@@ -798,7 +805,7 @@ public class PromptEnhancerExtension : Extension
             string systemNode = g.CreateNode("PrimitiveStringMultiline", new JObject() { ["value"] = system });
             inputs["system_prompt"] = new JArray(systemNode, 0);
         }
-        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, "")));
+        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, ""))) { DurationNote = VideoDurationNote(g) };
     }
 
     /// <summary>Parses a '[PE] LoRAs' value ('name:strength,name:strength') into the LoRA models it names. A missing strength means 1, a zero one skips the LoRA.</summary>
@@ -909,6 +916,81 @@ public class PromptEnhancerExtension : Extension
         }
     }
 
+    /// <summary>Loads the init image and the video end image, which are the first and last frames of an image-to-video generation (FL2VA, L2VA, ...).
+    /// They come after the prompt images, so those keep their 'Picture N' numbering. Sized like the prompt images: as loaded, unless 'Text Encoded Image' asks for a fixed size.
+    /// In a generation, the nodes Swarm already created to load them are reused; only the 'PE Enhance' button's workflow loads them itself.</summary>
+    static List<JArray> LoadFrameImages(WorkflowGenerator g)
+    {
+        int target = g.UserInput.Get(ComfyUIBackendExtension.TextEncodedImage, "auto") switch
+        {
+            "small" => 384,
+            "large" => 1024,
+            _ => 0
+        };
+        // Keeps the image's own aspect ratio, as 'GetPromptImage' does.
+        JArray sized(JArray image, (int Width, int Height) actual)
+        {
+            if (target == 0)
+            {
+                return image;
+            }
+            (int width, int height) = Utilities.ResToModelFit(actual.Width, actual.Height, target * target, precision: 1);
+            return [g.CreateNode("ImageScale", new JObject()
+            {
+                ["image"] = image,
+                ["width"] = width,
+                ["height"] = height,
+                ["crop"] = "disabled",
+                ["upscale_method"] = "lanczos"
+            }), 0];
+        }
+        List<JArray> images = [];
+        if (FrameImage(g, T2IParamTypes.InitImage) is Image init)
+        {
+            // Swarm loads the init image as node '15', resized to the generation's resolution.
+            JArray loaded = g.Workflow.ContainsKey("15") ? ["15", 0] : g.LoadImage(init, "${initimage}", true).Path;
+            images.Add(sized(loaded, (g.UserInput.GetImageWidth(), g.UserInput.GetImageHeight())));
+        }
+        if (FrameImage(g, T2IParamTypes.VideoEndImage) is Image end)
+        {
+            // The very same call the video stage makes, so Swarm's node cache hands back the node it already created, which loads the image as-is.
+            images.Add(sized(g.LoadImage(end, "${videoendframe}", false).Path, end.GetResolution()));
+        }
+        return images;
+    }
+
+    /// <summary>Gets an image parameter, if set to an actual image: an init video (video-to-video, upscalers, ...) is not a frame the upsampler can look at.</summary>
+    static Image FrameImage(WorkflowGenerator g, T2IRegisteredParam<Image> param) => g.UserInput.TryGet(param, out Image image) && image.Type.MetaType == MediaMetaType.Image ? image : null;
+
+    /// <summary>The video duration, for every video generation: lets the prompt upsampler fit the amount of content to the video, and FL2VA/L2VA system prompts align the last frame with its end.
+    /// 'Video Frames' in image-to-video mode (a video model is set), 'Text2Video Frames' in text-to-video mode (the model itself is a video model), divided by 'Video FPS'. Null for an image generation, or when 'Video Frames' isn't set in image-to-video mode.</summary>
+    static string VideoDurationNote(WorkflowGenerator g)
+    {
+        bool imageToVideo = g.UserInput.Get(T2IParamTypes.VideoModel, null) is not null;
+        if (!imageToVideo && !g.IsVideoModel())
+        {
+            return null;
+        }
+        int? frames = null;
+        if (imageToVideo)
+        {
+            frames = g.UserInput.TryGet(T2IParamTypes.VideoFrames, out int videoFrames) ? videoFrames : null;
+        }
+        else
+        {
+            // The latent the model generates into holds the actual frame count: 'Text2Video Frames', or the model's own default when it isn't set.
+            // Comfy never runs this node, nothing uses it (and in a full generation it's usually the very same node, reused).
+            frames = g.EmptyImage(g.UserInput.GetImageWidth(), g.UserInput.GetImageHeight(), 1).Frames;
+        }
+        if (frames is null)
+        {
+            return null;
+        }
+        // The text-to-video FPS also applies the model's own default when 'Video FPS' isn't set.
+        int fps = imageToVideo ? g.UserInput.Get(T2IParamTypes.VideoFPS, 24) : g.Text2VideoFPS();
+        return $"Video duration: {(frames.Value / (double)fps).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} seconds.";
+    }
+
     /// <summary>Creates a 'TextGenerate' node for one prompt, plus the metadata node for its reasoning if thinking is on.
     /// The caller saves the text itself under 'metaKey', once it knows the full text that goes on to the encoder.</summary>
     static JArray Enhance(WorkflowGenerator g, Setup setup, string userPrompt, string metaKey, JArray modelClip)
@@ -927,7 +1009,7 @@ public class PromptEnhancerExtension : Extension
         clip = ApplyLoras(g, setup, clip);
         JObject inputs = (JObject)setup.Inputs.DeepClone();
         inputs["clip"] = clip.DeepClone();
-        inputs["prompt"] = userPrompt;
+        inputs["prompt"] = setup.DurationNote is null ? userPrompt : $"{userPrompt}\n\n{setup.DurationNote}";
         string gen = g.CreateNode(g.Features.Contains(TextGenerateV2Feature) ? "TextGenerateV2" : "TextGenerate", inputs);
         if (inputs.Value<bool>("thinking"))
         {
