@@ -319,9 +319,90 @@ class PromptEnhancerButton {
         this.button.type = 'button';
         this.button.className = 'basic-button pe-enhance-button';
         this.button.innerText = this.label;
-        this.button.title = 'Prompt Enhancer: rewrite the prompt with the prompt upsampler, using the Prompt Enhancer settings.\nOnly the global text before the first section (<base>, <segment:...>, ...) is rewritten, with its prompt functions (<wildcard:>, <random:>, ...) resolved first.';
+        this.button.title = 'Enhance the prompt.';
         this.button.addEventListener('click', () => this.enhance());
-        getRequiredElementById('alt_prompt_region').appendChild(this.button);
+        // Prompts replaced by the button, as {before, after}, most recent last.
+        this.history = [];
+        this.undoButton = document.createElement('button');
+        this.undoButton.type = 'button';
+        this.undoButton.className = 'basic-button pe-undo-button';
+        this.undoButton.innerText = '↶';
+        this.undoButton.title = 'Undo enhancement (Ctrl+Z).';
+        this.undoButton.addEventListener('click', () => this.undo());
+        this.bar = createDiv(null, 'pe-enhance-bar');
+        this.bar.appendChild(this.undoButton);
+        this.bar.appendChild(this.button);
+        this.region = getRequiredElementById('alt_prompt_region');
+        this.imageArea = getRequiredElementById('alt_prompt_image_area');
+        this.region.appendChild(this.bar);
+        this.box.addEventListener('input', () => this.updateUndo());
+        this.box.addEventListener('change', () => this.updateUndo());
+        this.updateUndo();
+        // The gap above the prompt box moves with the attached images and the window size, so the buttons are placed from JS.
+        // The room for them under the images comes from the CSS, inside the area Swarm already measures for its layout.
+        let observer = new ResizeObserver(() => this.placeBar());
+        observer.observe(this.region);
+        observer.observe(this.imageArea);
+        this.placeBar();
+        // When the last image is removed, Swarm lays the page out before hiding the 'Clear Attachments' button, and drops its second layout call as a duplicate,
+        // so the page keeps the old height until something else moves. Laying it out again once the attachments area has its final size fixes that.
+        let extraArea = getRequiredElementById('alt_prompt_extra_area');
+        let extraHeight = extraArea.offsetHeight;
+        new ResizeObserver(() => {
+            if (extraArea.offsetHeight != extraHeight) {
+                extraHeight = extraArea.offsetHeight;
+                genTabLayout.reapplyPositions();
+            }
+        }).observe(extraArea);
+    }
+
+    /** Centers the buttons vertically in the gap above the prompt box: below the region's top border, or below the attached images when there are some. Only moves the buttons, never the layout. */
+    placeBar() {
+        let regionTop = this.region.getBoundingClientRect().top + this.region.clientTop;
+        let from = this.imageArea.children.length > 0 ? this.imageArea.getBoundingClientRect().bottom - regionTop : 0;
+        let gap = this.box.getBoundingClientRect().top - regionTop - from;
+        this.bar.style.top = `${from + Math.max(gap, 0) / 2}px`;
+    }
+
+    /** Index in the history of the enhancement whose result is the current prompt, or -1 if the prompt was edited since. */
+    undoIndex() {
+        for (let i = this.history.length - 1; i >= 0; i--) {
+            if (this.history[i].after == this.box.value) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Enables the undo button only while the prompt is still the result of an enhancement. */
+    updateUndo() {
+        this.undoButton.disabled = this.undoIndex() < 0;
+    }
+
+    /** Puts back the prompt as it was before the enhancement that produced the current one. */
+    undo() {
+        let index = this.undoIndex();
+        if (index < 0) {
+            this.updateUndo();
+            return;
+        }
+        let before = this.history[index].before;
+        this.history.length = index;
+        this.writePrompt(before);
+    }
+
+    /** Replaces the whole prompt as if typed, so the browser's own undo (Ctrl+Z) can bring the previous text back. */
+    writePrompt(text) {
+        let previousFocus = document.activeElement;
+        this.box.focus();
+        this.box.select();
+        if (!document.execCommand('insertText', false, text) || this.box.value != text) {
+            this.box.value = text;
+        }
+        if (previousFocus && previousFocus != this.box && previousFocus != document.body) {
+            previousFocus.focus();
+        }
+        triggerChangeFor(this.box);
     }
 
     /** Sends the current generate tab parameters to be enhanced, and replaces the prompt with the result. */
@@ -364,8 +445,8 @@ class PromptEnhancerButton {
         }
         this.setBusy(false);
         if (!data.interrupted) {
-            this.box.value = data.prompt;
-            triggerChangeFor(this.box);
+            this.history.push({ before: this.box.value, after: data.prompt });
+            this.writePrompt(data.prompt);
             if (data.params) {
                 this.setParams(data.params);
             }

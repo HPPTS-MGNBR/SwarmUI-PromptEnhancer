@@ -100,12 +100,32 @@
     box-sizing: border-box;
 }
 
-/* Enhance button: top-left edge of the prompt box, clear of Magic Prompt's centered buttons and the right-side token count. */
-.pe-enhance-button {
+.pe-enhance-bar {
     position: absolute;
     left: 2.5rem;
-    top: calc(0.5rem - 5px);
+    top: 0.25rem;
+    transform: translateY(-50%);
     z-index: 1;
+    display: flex;
+    gap: 0.2rem;
+}
+
+.alt-prompt-added-image-area:not(:empty) {
+    margin-bottom: 1.6rem;
+}
+.pe-undo-button {
+    padding: 0.2rem 0.45rem;
+    border-radius: 0.7rem;
+    font-weight: bold;
+    font-size: 0.7em;
+    line-height: 1;
+}
+/* No hand cursor while there is nothing to undo ('.basic-button' sets it on every button). */
+.pe-enhance-bar .pe-undo-button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+.pe-enhance-button {
     padding: 0.2rem 0.8rem;
     border-radius: 0.7rem;
     font-weight: bold;
