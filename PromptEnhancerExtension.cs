@@ -668,13 +668,17 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Metadata name of the total text generation time.</summary>
     public const string EnhancementTimeMeta = "Enhancement Time";
 
+    /// <summary>Node ID prefix of our 'TextGenerate' nodes, as '{prefix}:{number}'. ComfyUI streams the text being generated on the metadata channel, as the node ID directly followed by the text so far.
+    /// Swarm splits that at the first colon, and logs every message without a colon in its first 200 characters as invalid, ahead of any handler.
+    /// With this ID the colon always comes right after the prefix, so every message reaches <see cref="StoreMetadata"/> under this key, and is dropped there.</summary>
+    public const string TextProgressKey = "pe_text_progress";
+
     /// <summary>Stores the texts our 'SwarmAddSaveMetadataWS' nodes send back under a readable name (eg 'Enhanced Sub-Prompt A Thinking'), rather than Swarm's default 'custom_enhanced_subprompt_a_thinking'.
     /// Only the letters of a metadata name are kept when Swarm builds output paths, which the sub-prompt letters keep distinct.</summary>
     static bool StoreMetadata(T2IParamInput input, string key, string value)
     {
-        // ComfyUI streams the text being generated on the same websocket channel, as the node ID directly followed by the text so far.
-        // Swarm reads that as 'key:value' metadata wherever the text has a colon (eg 'custom_110instruction_caption' for JSON), so drop what our own nodes stream.
-        if (TimedNodes.TryGetValue(input, out HashSet<string> nodeIds) && nodeIds.Any(id => key.StartsWith(id)))
+        // What our 'TextGenerate' nodes stream while they write (see TextProgressKey).
+        if (key == TextProgressKey)
         {
             return true;
         }
@@ -1279,7 +1283,7 @@ public class PromptEnhancerExtension : Extension
         JObject inputs = (JObject)setup.Inputs.DeepClone();
         inputs["clip"] = clip.DeepClone();
         inputs["prompt"] = setup.DurationNote is null ? userPrompt : $"{userPrompt}\n\n{setup.DurationNote}";
-        string gen = g.CreateNode(g.Features.Contains(TextGenerateV2Feature) ? "TextGenerateV2" : "TextGenerate", inputs);
+        string gen = g.CreateNode(g.Features.Contains(TextGenerateV2Feature) ? "TextGenerateV2" : "TextGenerate", inputs, id: $"{TextProgressKey}:{g.LastID++}", idMandatory: false);
         if (inputs.Value<bool>("thinking"))
         {
             SaveMetadata(g, $"{metaKey}_thinking", new JArray(gen, 1));
