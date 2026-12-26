@@ -56,6 +56,10 @@
     flex-direction: column;
     gap: 0.25rem;
 }
+/* The hidden text box gets this class when the parameter is toggled off. */
+.disabled-input + .pe-lora-editor {
+    opacity: 0.5;
+}
 .pe-lora-rows {
     display: flex;
     flex-direction: column;

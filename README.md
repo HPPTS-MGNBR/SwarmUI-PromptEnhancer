@@ -24,11 +24,20 @@ When using a video model, the computed duration is always added after the prompt
 
 `LoRAs` applies LoRAs to the prompt upsampler only (eg Ideogram 4's "Magic Prompt" LoRA), never to the text encoder
 that encodes the prompt for the diffusion model. Pick one in the dropdown to add it to the list, each row has its own
-strength and a `✕` to remove it. Uses ComfyUI's `Load LoRA (Text Encoder)` node, or on older ComfyUI versions
+strength and a `✕` to remove it. Its toggle turns them all off at once. Uses ComfyUI's `Load LoRA (Text Encoder)` node, or on older ComfyUI versions
 `Load LoRA (Model and CLIP)` with the diffusion model at strength 0 (which then also loads the diffusion model for the
 `✨ PE Enhance` button).
 
+`Decensor` makes the prompt upsampler refuse less, for the LLMs that refuse to enhance some prompts. Like the LoRAs, it
+never touches the text encoder that encodes the prompt for the diffusion model. It is off by default: toggle it on, and
+keep it at 1 to remove refusals entirely, or lower it to keep more warnings. The first use of each LLM takes some more
+seconds, then the result is kept in ComfyUI's `models/text_decensor` folder.
+It needs the [Text Decensor](https://github.com/HPPTS-MGNBR/ComfyUI-TextDecensor) node, based on
+[freeweights](https://github.com/JakeATX/freeweights) by Jake K: if you don't have it, an `Install Text Decensor` button
+shows in the Prompt Enhancer group.
+
 Default sampling values should be sensible for most models, and are accessible with **Advanced Options** toggled on.
+Each one has its own toggle: turned off, it uses its default value.
 
 ![PE_params.jpg](Images/PE_params.jpg)
 

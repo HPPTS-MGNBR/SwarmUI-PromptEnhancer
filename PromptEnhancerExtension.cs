@@ -26,6 +26,9 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Feature flag for backends that have 'TextGenerateV2', used in place of the deprecated 'TextGenerate' when available.</summary>
     public const string TextGenerateV2Feature = "pe_text_generate_v2";
 
+    /// <summary>Feature flag for backends that have the 'TextDecensor' node, for <see cref="Decensor"/>. Also the ID to install that node with.</summary>
+    public const string DecensorFeature = "text_decensor";
+
     /// <summary>Value of <see cref="PromptUpsampler"/> that means "reuse the encoder the diffusion model already loads".</summary>
     public const string UseModelEncoder = "default";
 
@@ -35,7 +38,7 @@ public class PromptEnhancerExtension : Extension
 
     public static T2IRegisteredParam<int> MaxLength, TopK;
 
-    public static T2IRegisteredParam<double> Temperature, TopP, MinP, RepetitionPenalty;
+    public static T2IRegisteredParam<double> Decensor, Temperature, TopP, MinP, RepetitionPenalty;
 
     public static T2IRegisteredParam<bool> PromptImages, Thinking, SubPrompts;
 
@@ -100,6 +103,9 @@ public class PromptEnhancerExtension : Extension
         ComfyUIBackendExtension.NodeToFeatureMap["TextGenerate"] = Feature;
         ComfyUIBackendExtension.NodeToFeatureMap["TextGenerateV2"] = Feature;
         ComfyUIBackendExtension.NodeToFeatureMap["LoadLoraTextEncoder"] = LoraTextEncoderFeature;
+        ComfyUIBackendExtension.NodeToFeatureMap["TextDecensor"] = DecensorFeature;
+        InstallableFeatures.RegisterInstallableFeature(new("Text Decensor", DecensorFeature, "https://github.com/HPPTS-MGNBR/ComfyUI-TextDecensor", "Hippotes",
+            "This will install the Text Decensor ComfyUI node developed by Hippotes, based on freeweights by Jake K.\nIt makes the prompt upsampler refuse less, and is only used when you turn '[PE] Decensor' on.\nDo you wish to install?"));
         ComfyUIAPIAbstractBackend.AltCustomMetadataHandlers.Add(StoreMetadata);
         ComfyUIBackendExtension.RawObjectInfoParsers.Add(raw =>
         {
@@ -139,7 +145,10 @@ public class PromptEnhancerExtension : Extension
             UseModelEncoder, Group: Group, FeatureFlag: Feature, OrderPriority: 1, Permission: Permissions.ModelParams, GetValues: EncoderValues
             ));
         Loras = T2IParamTypes.Register<string>(new("[PE] LoRAs", "LoRAs applied to the prompt upsampler only (eg Ideogram 4's 'Magic Prompt' LoRA), never to the text encoder that encodes the prompt for the diffusion model.\nPick a LoRA to add it to the list, each one with its own strength.\nStored as 'name:strength,name:strength'.",
-            "", IgnoreIf: "", Group: Group, FeatureFlag: Feature, OrderPriority: 1.5, Permission: Permissions.ModelParams
+            "", IgnoreIf: "", Toggleable: true, Group: Group, FeatureFlag: Feature, OrderPriority: 1.5, Permission: Permissions.ModelParams
+            ));
+        Decensor = T2IParamTypes.Register<double>(new("[PE] Decensor", "Makes the prompt upsampler refuse less, never the text encoder that encodes the prompt for the diffusion model.\nThis is how much of the LLM's refusals to remove: 1 removes them entirely, lower values keep more warnings, higher ones may damage the text.\nThe first use of each LLM takes some more seconds, to find what makes it refuse.",
+            "1", Min: 0, Max: 2, Step: 0.05, Toggleable: true, Group: Group, FeatureFlag: DecensorFeature, OrderPriority: 1.7
             ));
         SystemPrompt = T2IParamTypes.Register<string>(new("[PE] System Prompt", "Which system prompt instructs the prompt upsampler on how to rewrite your prompt.\n'None' sends your prompt through the LLM's own default template.\nUse the 'Edit' button to manage your system prompts.",
             DefaultSystemPrompt, Group: Group, FeatureFlag: Feature, OrderPriority: 2, GetValues: session => ["None", .. SystemPromptsFor(session?.User).Keys.OrderBy(k => k.ToLowerFast())]
@@ -152,23 +161,23 @@ public class PromptEnhancerExtension : Extension
         EncoderType = T2IParamTypes.Register<string>(new("[PE] Encoder Type", "Which ComfyUI text encoder type to load an explicitly chosen prompt upsampler as.\nLeave off to use the same type the diffusion model loads its own text encoder with.",
             "stable_diffusion", Group: Group, FeatureFlag: Feature, OrderPriority: 4, IsAdvanced: true, Toggleable: true, GetValues: _ => ComfyEncoderTypes
             ));
-        MaxLength = T2IParamTypes.Register<int>(new("[PE] Max Length", "Maximum length in tokens of the enhanced prompt.",
-            "4096", Min: 1, Max: 32768, Group: Group, FeatureFlag: Feature, OrderPriority: 5, IsAdvanced: true
+        MaxLength = T2IParamTypes.Register<int>(new("[PE] Max Length", "Maximum length in tokens of the enhanced prompt.\nLeave off for the default, 4096.",
+            "4096", Toggleable: true, Min: 1, Max: 32768, Group: Group, FeatureFlag: Feature, OrderPriority: 5, IsAdvanced: true
             ));
-        Temperature = T2IParamTypes.Register<double>(new("[PE] Temperature", "Sampling temperature. Higher is more creative and less predictable.",
-            "0.7", Min: 0.01, Max: 2, Step: 0.05, Group: Group, FeatureFlag: Feature, OrderPriority: 6, IsAdvanced: true
+        Temperature = T2IParamTypes.Register<double>(new("[PE] Temperature", "Sampling temperature. Higher is more creative and less predictable.\nLeave off for the default, 0.7.",
+            "0.7", Toggleable: true, Min: 0.01, Max: 2, Step: 0.05, Group: Group, FeatureFlag: Feature, OrderPriority: 6, IsAdvanced: true
             ));
-        TopP = T2IParamTypes.Register<double>(new("[PE] Top P", "Nucleus sampling cutoff.",
-            "0.95", Min: 0, Max: 1, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 7, IsAdvanced: true
+        TopP = T2IParamTypes.Register<double>(new("[PE] Top P", "Nucleus sampling cutoff.\nLeave off for the default, 0.95.",
+            "0.95", Toggleable: true, Min: 0, Max: 1, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 7, IsAdvanced: true
             ));
-        TopK = T2IParamTypes.Register<int>(new("[PE] Top K", "How many candidate tokens to sample from. 0 disables.",
-            "64", Min: 0, Max: 1000, Group: Group, FeatureFlag: Feature, OrderPriority: 8, IsAdvanced: true
+        TopK = T2IParamTypes.Register<int>(new("[PE] Top K", "How many candidate tokens to sample from. 0 disables.\nLeave off for the default, 64.",
+            "64", Toggleable: true, Min: 0, Max: 1000, Group: Group, FeatureFlag: Feature, OrderPriority: 8, IsAdvanced: true
             ));
-        MinP = T2IParamTypes.Register<double>(new("[PE] Min P", "Drops candidate tokens less likely than this fraction of the most likely one. 0 disables.",
-            "0.05", Min: 0, Max: 1, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 9, IsAdvanced: true
+        MinP = T2IParamTypes.Register<double>(new("[PE] Min P", "Drops candidate tokens less likely than this fraction of the most likely one. 0 disables.\nLeave off for the default, 0.05.",
+            "0.05", Toggleable: true, Min: 0, Max: 1, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 9, IsAdvanced: true
             ));
-        RepetitionPenalty = T2IParamTypes.Register<double>(new("[PE] Repetition Penalty", "Penalizes tokens that were already generated. 1 disables.",
-            "1.05", Min: 0, Max: 5, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 10, IsAdvanced: true
+        RepetitionPenalty = T2IParamTypes.Register<double>(new("[PE] Repetition Penalty", "Penalizes tokens that were already generated. 1 disables.\nLeave off for the default, 1.05.",
+            "1.05", Toggleable: true, Min: 0, Max: 5, Step: 0.01, Group: Group, FeatureFlag: Feature, OrderPriority: 10, IsAdvanced: true
             ));
         Thinking = T2IParamTypes.Register<bool>(new("[PE] Thinking", "Let the prompt upsampler reason before answering, if it supports a thinking mode.\nThe reasoning is saved to the image metadata, separately from the enhanced prompt.",
             "false", Group: Group, FeatureFlag: Feature, OrderPriority: 11, IsAdvanced: true
@@ -556,10 +565,13 @@ public class PromptEnhancerExtension : Extension
 
     /// <summary>Everything a 'TextGenerate' node needs beyond the prompt itself, resolved once per generation.
     /// <see cref="Clip"/> is an explicitly chosen encoder, or null to use the diffusion model's own encoder as each prompt's encode node gets it.
-    /// <see cref="Loras"/> are applied to whichever encoder each 'TextGenerate' node uses.</summary>
+    /// <see cref="Loras"/> and <see cref="DecensorStrength"/> are applied to whichever encoder each 'TextGenerate' node uses.</summary>
     public record class Setup(JArray Clip, JObject Inputs, List<(T2IModel Lora, double Strength)> Loras)
     {
-        /// <summary>Encoders with <see cref="Loras"/> applied, by the encoder output they patch, so each one is only patched once.</summary>
+        /// <summary>Strength of the 'TextDecensor' node, 0 for no such node.</summary>
+        public double DecensorStrength;
+
+        /// <summary>Encoders already patched by <see cref="PatchEncoder"/>, by the encoder output they patch, so each one is only patched once.</summary>
         public Dictionary<string, JArray> PatchedClips = [];
 
         /// <summary>Line added after each prompt to enhance, giving the duration of a video generation (see <see cref="VideoDurationNote"/>) or the duration set for a music model (see <see cref="AudioDurationNote"/>). Null for none.</summary>
@@ -876,7 +888,11 @@ public class PromptEnhancerExtension : Extension
             string systemNode = g.CreateNode("PrimitiveStringMultiline", new JObject() { ["value"] = system });
             inputs["system_prompt"] = new JArray(systemNode, 0);
         }
-        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, ""))) { DurationNote = VideoDurationNote(g) ?? AudioDurationNote(g) };
+        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, "")))
+        {
+            DecensorStrength = g.UserInput.Get(Decensor, 0),
+            DurationNote = VideoDurationNote(g) ?? AudioDurationNote(g)
+        };
     }
 
     /// <summary>Parses a '[PE] LoRAs' value ('name:strength,name:strength') into the LoRA models it names. A missing strength means 1, a zero one skips the LoRA.</summary>
@@ -909,20 +925,38 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Most rows a 'LoadLoraTextEncoder' node takes.</summary>
     const int MaxLorasPerNode = 20;
 
-    /// <summary>Applies the setup's LoRAs to a text encoder output, for text generation only: the encode nodes keep the encoder as it was.
-    /// Uses 'LoadLoraTextEncoder' when the backend has it, else a 'LoraLoader' chain fed the current diffusion model at strength 0, of which only the encoder output is used.</summary>
-    static JArray ApplyLoras(WorkflowGenerator g, Setup setup, JArray clip)
+    /// <summary>Applies the setup's decensoring, then its LoRAs, to a text encoder output, for text generation only: the encode nodes keep the encoder as it was.</summary>
+    static JArray PatchEncoder(WorkflowGenerator g, Setup setup, JArray clip)
     {
-        if (!setup.Loras.Any())
+        string key = $"{clip[0]}/{clip[1]}";
+        if (!setup.PatchedClips.TryGetValue(key, out JArray patched))
+        {
+            patched = ApplyLoras(g, setup, ApplyDecensor(g, setup, clip));
+            setup.PatchedClips[key] = patched;
+        }
+        return patched;
+    }
+
+    /// <summary>Adds the 'TextDecensor' node after a text encoder output, if the setup asks for it.</summary>
+    static JArray ApplyDecensor(WorkflowGenerator g, Setup setup, JArray clip)
+    {
+        if (setup.DecensorStrength == 0)
         {
             return clip;
         }
-        string key = $"{clip[0]}/{clip[1]}";
-        if (setup.PatchedClips.TryGetValue(key, out JArray patched))
+        return [g.CreateNode("TextDecensor", new JObject()
         {
-            return patched;
-        }
-        patched = clip;
+            ["clip"] = clip.DeepClone(),
+            ["strength"] = setup.DecensorStrength,
+            ["mode"] = "project"
+        }), 0];
+    }
+
+    /// <summary>Applies the setup's LoRAs to a text encoder output.
+    /// Uses 'LoadLoraTextEncoder' when the backend has it, else a 'LoraLoader' chain fed the current diffusion model at strength 0, of which only the encoder output is used.</summary>
+    static JArray ApplyLoras(WorkflowGenerator g, Setup setup, JArray clip)
+    {
+        JArray patched = clip;
         if (g.Features.Contains(LoraTextEncoderFeature))
         {
             for (int start = 0; start < setup.Loras.Count; start += MaxLorasPerNode)
@@ -953,7 +987,6 @@ public class PromptEnhancerExtension : Extension
                 patched = [loader, 1];
             }
         }
-        setup.PatchedClips[key] = patched;
         return patched;
     }
 
@@ -1279,7 +1312,7 @@ public class PromptEnhancerExtension : Extension
                 throw new SwarmUserErrorException("Prompt Enhancer: the selected model's text encoder is not an LLM and cannot generate text. Pick an explicit LLM in '[PE] Prompt Upsampler'.");
             }
         }
-        clip = ApplyLoras(g, setup, clip);
+        clip = PatchEncoder(g, setup, clip);
         JObject inputs = (JObject)setup.Inputs.DeepClone();
         inputs["clip"] = clip.DeepClone();
         inputs["prompt"] = setup.DurationNote is null ? userPrompt : $"{userPrompt}\n\n{setup.DurationNote}";

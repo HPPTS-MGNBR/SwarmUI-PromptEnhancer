@@ -526,6 +526,9 @@ class PromptEnhancerButton {
 
 promptEnhancerButton = new PromptEnhancerButton();
 
+// Shown in the Prompt Enhancer group while the backend lacks the node '[PE] Decensor' needs.
+addInstallButton('promptenhancer', 'text_decensor', 'text_decensor', 'Install Text Decensor');
+
 promptTabComplete.registerPrefix('peignore', 'Prompt Enhancer: text kept in the prompt as-is, but never shown to the prompt upsampler (eg a LoRA trigger phrase, boilerplate). Placed ahead of the enhanced text if written ahead of any other text, after it otherwise.', (prefix) => {
     return ['\nText to keep out of the prompt upsampler.'];
 });
