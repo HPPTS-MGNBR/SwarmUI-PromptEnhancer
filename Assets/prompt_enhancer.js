@@ -227,8 +227,26 @@ class PromptEnhancerLoras {
         this.box = box;
         // Presets, image metadata reuse and parameter resets all set the text box and trigger 'change'.
         box.addEventListener('change', () => this.render());
+        let toggler = document.getElementById('input_peloras_toggle');
+        if (toggler) {
+            toggler.addEventListener('change', () => this.syncDisabled());
+        }
         this.fillAdder();
         this.render();
+    }
+
+    /** Disables the editor controls whenever the '[PE] LoRAs' toggle is off. */
+    syncDisabled() {
+        let toggler = document.getElementById('input_peloras_toggle');
+        let disabled = Boolean(toggler && !toggler.checked);
+        if (this.adder) {
+            this.adder.disabled = disabled;
+        }
+        if (this.rows) {
+            for (let control of this.rows.querySelectorAll('input, button')) {
+                control.disabled = disabled;
+            }
+        }
     }
 
     /** Parses the text box ('name:strength,name:strength') into a list of {name, strength}. */
@@ -304,6 +322,7 @@ class PromptEnhancerLoras {
             row.appendChild(remove);
             this.rows.appendChild(row);
         }
+        this.syncDisabled();
     }
 }
 
@@ -379,16 +398,19 @@ class PromptEnhancerButton {
         this.undoButton.disabled = this.undoIndex() < 0;
     }
 
-    /** Puts back the prompt as it was before the enhancement that produced the current one. */
+    /** Puts back the prompt (and any music parameters changed alongside it) as they were before the enhancement that produced the current one. */
     undo() {
         let index = this.undoIndex();
         if (index < 0) {
             this.updateUndo();
             return;
         }
-        let before = this.history[index].before;
+        let entry = this.history[index];
         this.history.length = index;
-        this.writePrompt(before);
+        this.writePrompt(entry.before);
+        if (entry.savedParams) {
+            this.restoreParams(entry.savedParams);
+        }
     }
 
     /** Replaces the whole prompt as if typed, so the browser's own undo (Ctrl+Z) can bring the previous text back. */
@@ -461,11 +483,10 @@ class PromptEnhancerButton {
         }
         this.setBusy(false);
         if (!data.interrupted) {
-            this.history.push({ before: this.box.value, after: data.prompt });
+            let before = this.box.value;
+            let savedParams = data.params ? this.setParams(data.params) : null;
+            this.history.push({ before: before, after: data.prompt, savedParams: savedParams });
             this.writePrompt(data.prompt);
-            if (data.params) {
-                this.setParams(data.params);
-            }
         }
         if (data.parser_warnings) {
             let rect = this.button.getBoundingClientRect();
@@ -473,32 +494,68 @@ class PromptEnhancerButton {
         }
     }
 
-    /** Sets generate tab parameters to the given values by ID (a music model's style, BPM, duration, ...), turning on their group and their own toggle as needed, the same way reusing an image's parameters does. */
+    /** Sets generate tab parameters to the given values by ID (a music model's style, BPM, duration, ...), turning on their group and their own toggle as needed, the same way reusing an image's parameters does.
+     * Returns a snapshot of the previous parameter values and toggle states so 'undo()' can restore them. */
     setParams(params) {
+        let savedParams = [];
+        let savedGroups = [];
+        let seenGroups = new Set();
         for (let id of Object.keys(params)) {
             let param = gen_param_types.find(p => p.id == id);
             let elem = document.getElementById(`input_${id}`);
             if (!param || !elem) {
                 continue;
             }
+            let toggler = param.toggleable ? document.getElementById(`input_${id}_toggle`) : null;
+            savedParams.push({
+                param: param,
+                id: id,
+                value: getInputVal(elem, true),
+                toggleChecked: toggler ? toggler.checked : null
+            });
             let group = param.group;
             while (group) {
-                if (group.toggles) {
+                if (group.toggles && !seenGroups.has(group.id)) {
+                    seenGroups.add(group.id);
                     let toggle = getRequiredElementById(`input_group_content_${group.id}_toggle`);
+                    savedGroups.push({ toggle: toggle, checked: toggle.checked });
                     if (!toggle.checked) {
                         toggle.click();
                     }
                 }
                 group = group.parent;
             }
-            if (param.toggleable) {
-                let toggle = getRequiredElementById(`input_${id}_toggle`);
-                if (!toggle.checked) {
-                    toggle.checked = true;
+            if (toggler && !toggler.checked) {
+                toggler.checked = true;
+                doToggleEnable(elem.id);
+            }
+            setDirectParamValue(param, params[id]);
+        }
+        return { params: savedParams, groups: savedGroups };
+    }
+
+    /** Restores parameters and group toggles captured by 'setParams'. */
+    restoreParams(saved) {
+        for (let item of saved.params) {
+            let elem = document.getElementById(`input_${item.id}`);
+            if (!elem) {
+                continue;
+            }
+            if (item.value != null) {
+                setDirectParamValue(item.param, item.value);
+            }
+            if (item.toggleChecked != null) {
+                let toggler = document.getElementById(`input_${item.id}_toggle`);
+                if (toggler && toggler.checked != item.toggleChecked) {
+                    toggler.checked = item.toggleChecked;
                     doToggleEnable(elem.id);
                 }
             }
-            setDirectParamValue(param, params[id]);
+        }
+        for (let g of saved.groups) {
+            if (g.toggle && g.toggle.checked != g.checked) {
+                g.toggle.click();
+            }
         }
     }
 

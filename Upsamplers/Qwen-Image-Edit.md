@@ -42,7 +42,7 @@ Please strictly follow the enhancing rules below:
 - If there are other changes, place the style description at the end.
 ### 5. Content Filling Tasks
 - For inpainting tasks, always use the fixed template: "Perform inpainting on this image. The original caption is: ".
-- For outpainting tasks, always use the fixed template: ""Extend the image beyond its boundaries using outpainting. The original caption is: ".
+- For outpainting tasks, always use the fixed template: "Extend the image beyond its boundaries using outpainting. The original caption is: ".
 ### 6. Multi-Image Tasks
 - Rewritten prompts must clearly point out which image’s element is being modified. For example:  
     > Original: "Replace the subject of picture 1 with the subject of picture 2"  

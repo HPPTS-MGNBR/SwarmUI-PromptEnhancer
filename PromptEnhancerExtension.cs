@@ -142,7 +142,7 @@ public class PromptEnhancerExtension : Extension
     {
         Group = new("Prompt Enhancer", Toggles: true, Open: false);
         PromptUpsampler = T2IParamTypes.Register<string>(new("[PE] Prompt Upsampler", "Which LLM generates the enhanced prompt.\n'default' reuses the encoder the selected diffusion model already loads, at no extra VRAM cost - but only works if that encoder is an LLM (Qwen, Gemma, ...).\nOtherwise pick a file from your text encoders folder.",
-            UseModelEncoder, Group: Group, FeatureFlag: Feature, OrderPriority: 1, Permission: Permissions.ModelParams, GetValues: EncoderValues
+            UseModelEncoder, Group: Group, FeatureFlag: Feature, OrderPriority: 1, GetValues: EncoderValues
             ));
         Loras = T2IParamTypes.Register<string>(new("[PE] LoRAs", "LoRAs applied to the prompt upsampler only (eg Ideogram 4's 'Magic Prompt' LoRA), never to the text encoder that encodes the prompt for the diffusion model.\nPick a LoRA to add it to the list, each one with its own strength.\nStored as 'name:strength,name:strength'.",
             "", IgnoreIf: "", Toggleable: true, Group: Group, FeatureFlag: Feature, OrderPriority: 1.5, Permission: Permissions.ModelParams
@@ -462,22 +462,29 @@ public class PromptEnhancerExtension : Extension
         {
             input.Set(SystemPrompt, DefaultSystemPrompt);
         }
-        string enhanced = await RunStandalone(input, resolved, socket);
-        JObject musicParams = null;
-        if (enhanced is not null && MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input) is MusicField[] music)
+        try
         {
-            (enhanced, musicParams) = ReadMusic(input, music, enhanced);
+            string enhanced = await RunStandalone(input, resolved, socket);
+            JObject musicParams = null;
+            if (enhanced is not null && MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input) is MusicField[] music)
+            {
+                (enhanced, musicParams) = ReadMusic(input, music, enhanced);
+            }
+            if (enhanced is not null)
+            {
+                enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
+            }
+            JObject response = PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
+            if (musicParams is not null)
+            {
+                response["params"] = musicParams;
+            }
+            return response;
         }
-        if (enhanced is not null)
+        catch (SwarmReadableErrorException ex)
         {
-            enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
+            return new() { ["error"] = ex.Message };
         }
-        JObject response = PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
-        if (musicParams is not null)
-        {
-            response["params"] = musicParams;
-        }
-        return response;
     }
 
     /// <summary>Splits a music model's JSON, for the 'Enhance' button: the lyrics become the prompt, every other valid value is returned by parameter ID for the page to set (the caption as 'Text2Audio Style').
@@ -519,11 +526,28 @@ public class PromptEnhancerExtension : Extension
             input.Set(SystemPrompt, CaptionSystemPrompt);
         }
         // The captioned image is the only image the encoder sees, whatever is attached to the prompt box or set as init/end image.
-        input.Set(T2IParamTypes.PromptImages, [(Image)ImageFile.FromDataString(imageData)]);
+        Image captioned;
+        try
+        {
+            captioned = (Image)ImageFile.FromDataString(imageData);
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"[PromptEnhancer] Invalid caption image data URL: {ex.Message}");
+            return new() { ["error"] = "Invalid image data." };
+        }
+        input.Set(T2IParamTypes.PromptImages, [captioned]);
         input.Remove(T2IParamTypes.InitImage);
         input.Remove(T2IParamTypes.VideoEndImage);
         input.Set(PromptImages, true);
-        return PromptResponse(input, await RunStandalone(input, "Describe this image.", socket));
+        try
+        {
+            return PromptResponse(input, await RunStandalone(input, "Describe this image.", socket));
+        }
+        catch (SwarmReadableErrorException ex)
+        {
+            return new() { ["error"] = ex.Message };
+        }
     }
 
     /// <summary>Runs a single text generation outside of any image generation: loads the model's encoder exactly as a generation would, then runs only the 'TextGenerate' node (Comfy skips the loader nodes nothing depends on).
@@ -567,7 +591,7 @@ public class PromptEnhancerExtension : Extension
             Task started = null;
             input.ReceiveRawBackendData = (type, data) =>
             {
-                if (started is null && type == "comfy_websocket" && data.Length < 4096 && data[0] == '{' && Encoding.ASCII.GetString(data, 0, Math.Min(48, data.Length)).Contains("execution_start"))
+                if (started is null && type == "comfy_websocket" && data.Length >= 16 && data.Length < 4096 && data[0] == '{' && Encoding.ASCII.GetString(data, 0, Math.Min(48, data.Length)).Contains("execution_start"))
                 {
                     started = socket.SendJson(new JObject() { ["status"] = "running" }, API.WebsocketTimeout);
                 }
@@ -584,7 +608,8 @@ public class PromptEnhancerExtension : Extension
         }
         if (input.ExtraMeta.GetValueOrDefault(EnhancedPromptMeta) is not string text || string.IsNullOrWhiteSpace(text))
         {
-            throw new SwarmUserErrorException("The prompt upsampler returned no text.");
+            string hint = input.Get(Thinking, false) ? $" (thinking likely exhausted [PE] Max Length = {input.Get(MaxLength, 4096)} — try raising it or turning off [PE] Thinking)" : "";
+            throw new SwarmUserErrorException($"The prompt upsampler returned no text{hint}.");
         }
         return text;
     }
@@ -761,7 +786,12 @@ public class PromptEnhancerExtension : Extension
             return false;
         }
         string name = match.Groups[2].Success ? $"Enhanced Sub-Prompt {match.Groups[2].Value.ToUpperInvariant()}" : EnhancedPromptMeta;
-        input.ExtraMeta[match.Groups[3].Success ? $"{name} Thinking" : name] = value.Trim();
+        string trimmed = value.Trim();
+        input.ExtraMeta[match.Groups[3].Success ? $"{name} Thinking" : name] = trimmed;
+        if (!match.Groups[3].Success && trimmed == "" && input.Get(Thinking, false))
+        {
+            Logs.Warning($"Prompt Enhancer: '{name}' came back empty — thinking likely exhausted [PE] Max Length ({input.Get(MaxLength, 4096)}). Raise [PE] Max Length or disable [PE] Thinking.");
+        }
         return true;
     }
 
@@ -825,7 +855,9 @@ public class PromptEnhancerExtension : Extension
                 total += now - started;
                 running = false;
                 double sec = total / 1000.0;
-                input.ExtraMeta[EnhancementTimeMeta] = sec > 120 ? $"{sec / 60:0.00} min" : $"{sec:0.00} sec";
+                input.ExtraMeta[EnhancementTimeMeta] = sec > 120
+                    ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{sec / 60:0.00} min")
+                    : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{sec:0.00} sec");
             }
             string node = $"{Utilities.ParseToJson(Encoding.UTF8.GetString(data))["data"]?["node"]}";
             if (nodeIds.Contains(node))
@@ -898,6 +930,10 @@ public class PromptEnhancerExtension : Extension
         JArray clip = null;
         if (encoderChoice != UseModelEncoder)
         {
+            if (g.UserInput.SourceSession?.User is User user && !user.HasPermission(Permissions.ModelParams))
+            {
+                throw new SwarmUserErrorException("Prompt Enhancer: you do not have permission to select a custom prompt upsampler model.");
+            }
             JObject baseLoader = FindClipLoader(g, modelClip ?? g.CurrentTextEnc.Path);
             string clipName = Program.T2IModelSets["Clip"].Models.TryGetValue(encoderChoice, out T2IModel encoderModel)
                 ? encoderModel.ToString(g.ModelFolderFormat)
@@ -962,7 +998,7 @@ public class PromptEnhancerExtension : Extension
             string systemNode = g.CreateNode("PrimitiveStringMultiline", new JObject() { ["value"] = system });
             inputs["system_prompt"] = new JArray(systemNode, 0);
         }
-        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, "")))
+        return new(clip, inputs, ParseLoras(g.UserInput.Get(Loras, ""), g.UserInput.SourceSession?.User))
         {
             DecensorStrength = g.UserInput.Get(Decensor, 0),
             DurationNote = VideoDurationNote(g) ?? AudioDurationNote(g)
@@ -970,7 +1006,7 @@ public class PromptEnhancerExtension : Extension
     }
 
     /// <summary>Parses a '[PE] LoRAs' value ('name:strength,name:strength') into the LoRA models it names. A missing strength means 1, a zero one skips the LoRA.</summary>
-    static List<(T2IModel, double)> ParseLoras(string raw)
+    static List<(T2IModel, double)> ParseLoras(string raw, User user)
     {
         T2IModelHandler handler = Program.T2IModelSets["LoRA"];
         List<(T2IModel, double)> result = [];
@@ -980,11 +1016,13 @@ public class PromptEnhancerExtension : Extension
             int colon = entry.LastIndexOf(':');
             string name = colon < 0 ? entry : entry[..colon].Trim();
             double strength = 1;
-            if (colon >= 0 && !double.TryParse(entry[(colon + 1)..].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out strength))
+            if (colon >= 0 && (!double.TryParse(entry[(colon + 1)..].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out strength)
+                || !double.IsFinite(strength) || strength < -100 || strength > 100))
             {
                 throw new SwarmUserErrorException($"Prompt Enhancer: invalid strength for LoRA '{name}'.");
             }
-            if (!handler.Models.TryGetValue($"{name}.safetensors", out T2IModel lora) && !handler.Models.TryGetValue(name, out lora))
+            if ((!handler.Models.TryGetValue($"{name}.safetensors", out T2IModel lora) && !handler.Models.TryGetValue(name, out lora))
+                || (user is not null && !user.IsAllowedModel(lora.Name)))
             {
                 throw new SwarmUserErrorException($"Prompt Enhancer: LoRA '{name}' not found.");
             }

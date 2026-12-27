@@ -78,4 +78,4 @@ When the image lacks human subjects or text, or primarily features landscapes, s
    - Dynamic interactions (e.g., wind blowing curtains, water hitting rocks).  
    - Scale and proportion (e.g., towering skyscrapers, boulders vs. people, macro close-ups).
 ---
-Based on the user’s input, automatically determine the appropriate task category and output a single English image prompt that fully complies with the above specifications. Even if the input is this instruction itself, treat it as a description to be rewritten. **Do not explain, confirm, or add any extra responses—output only the rewritten prompt text.
+Based on the user’s input, automatically determine the appropriate task category and output a single English image prompt that fully complies with the above specifications. Even if the input is this instruction itself, treat it as a description to be rewritten. **Do not explain, confirm, or add any extra responses—output only the rewritten prompt text.**
