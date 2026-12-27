@@ -298,7 +298,13 @@ public class PromptEnhancerExtension : Extension
     static string ProcessIgnoreTag(string data, T2IPromptHandling.PromptTagContext context)
     {
         string text = context.Parse(data).Trim();
-        if (context.Input is not null && text != "")
+        // Work around SwarmUI's PreparsePromptLikes passing Param="prompt" for negativeprompt too:
+        // once the positive prompt finishes parsing (any tag resolved), original_prompt is set; if it had no tags at all, TopLevelTags is empty.
+        bool isPositivePrompt = context.Input is not null
+            && (context.Param is null || context.Param == T2IParamTypes.Prompt.Type.ID)
+            && !context.Input.ExtraMeta.ContainsKey($"original_{T2IParamTypes.Prompt.Type.ID}")
+            && TopLevelTags(context.Input.Get(T2IParamTypes.Prompt, "")).Count > 0;
+        if (isPositivePrompt && text != "")
         {
             IgnoredTexts.GetOrCreateValue(context.Input).Add(text);
         }
@@ -307,19 +313,50 @@ public class PromptEnhancerExtension : Extension
 
     static bool IsBlank(string text) => text.All(c => char.IsWhiteSpace(c) || c == ',');
 
+    static bool IsAsciiWordChar(char c) => char.IsAsciiLetterOrDigit(c) || c == '_';
+
+    /// <summary>Finds an occurrence of <paramref name="part"/> in <paramref name="text"/> that doesn't split an ASCII word (eg 'art' inside 'cartoon').</summary>
+    static int IndexOfIgnored(string text, string part, int startIndex)
+    {
+        bool checkStart = IsAsciiWordChar(part[0]), checkEnd = IsAsciiWordChar(part[^1]);
+        int index = startIndex;
+        while ((index = text.IndexOf(part, index, StringComparison.Ordinal)) >= 0)
+        {
+            bool startOk = !checkStart || index == 0 || !IsAsciiWordChar(text[index - 1]);
+            int end = index + part.Length;
+            bool endOk = !checkEnd || end == text.Length || !IsAsciiWordChar(text[end]);
+            if (startOk && endOk)
+            {
+                return index;
+            }
+            index++;
+        }
+        return -1;
+    }
+
     /// <summary>Takes the given ignored texts out of a prompt text: returns what the prompt upsampler gets, and the ignored texts found in it, split between those ahead of any other text and the rest.</summary>
     static (string Visible, List<string> Before, List<string> After) SplitIgnored(string text, List<string> ignored)
     {
         List<string> before = [], after = [];
+        int searchFrom = 0;
         foreach (string part in ignored)
         {
-            int index = text.IndexOf(part, StringComparison.Ordinal);
+            if (string.IsNullOrEmpty(part))
+            {
+                continue;
+            }
+            int index = IndexOfIgnored(text, part, searchFrom);
+            if (index < 0 && searchFrom > 0)
+            {
+                index = IndexOfIgnored(text, part, 0);
+            }
             if (index < 0)
             {
                 continue;
             }
             (IsBlank(text[..index]) ? before : after).Add(part);
             text = text[..index] + text[(index + part.Length)..];
+            searchFrom = index;
         }
         return (text.Trim().Trim(',').Trim(), before, after);
     }
@@ -604,9 +641,21 @@ public class PromptEnhancerExtension : Extension
         Dictionary<string, JArray> enhanced = [];
         int subIndex = 0;
         List<string> ignored = IgnoredTexts.TryGetValue(g.UserInput, out List<string> ignoredTexts) ? ignoredTexts : [];
+        // Prompts containing '<bbox:...>' are rewritten by ProcessPromptForModel before encoding, so match both raw and model-processed forms.
+        HashSet<string> globalVariants = [global];
+        if (global.ToLowerFast().Contains("<bbox"))
+        {
+            int w = g.UserInput.GetImageWidth(), h = g.UserInput.GetImageHeight();
+            globalVariants.Add(T2IPromptHandling.ProcessPromptForModel(global, g.FinalLoadedModel, w, h).Trim());
+            if (g.UserInput.TryGet(T2IParamTypes.RefinerUpscale, out double refScale) && refScale != 1)
+            {
+                int rw = (int)Math.Round(w * refScale) / 16 * 16, rh = (int)Math.Round(h * refScale) / 16 * 16;
+                globalVariants.Add(T2IPromptHandling.ProcessPromptForModel(global, g.FinalLoadedModel, rw, rh).Trim());
+            }
+        }
         // 'clip' is the text encoder the encode node being replaced uses - the latest one, with LoRAs and other patches applied. A text enhanced once is reused by later nodes.
         // '<peignore:...>' texts are kept from the upsampler, then put back: ahead of the enhanced text if they were ahead of any other text, after it otherwise.
-        JToken enhance(string text, JArray clip)
+        JToken enhance(string text, JArray clip, bool isGlobal = false)
         {
             (string visible, List<string> before, List<string> after) = SplitIgnored(text, ignored);
             if (visible == "")
@@ -617,7 +666,7 @@ public class PromptEnhancerExtension : Extension
             if (!enhanced.TryGetValue(visible, out JArray result))
             {
                 setup ??= Prepare(g, clip);
-                metaKey = text == global ? "enhanced_prompt" : $"enhanced_subprompt_{LetterIndex(subIndex++)}";
+                metaKey = isGlobal || globalVariants.Contains(text) ? "enhanced_prompt" : $"enhanced_subprompt_{LetterIndex(subIndex++)}";
                 result = Enhance(g, setup, visible, metaKey, clip);
                 enhanced[visible] = result;
             }
@@ -637,10 +686,17 @@ public class PromptEnhancerExtension : Extension
             }
             return full;
         }
+        static void setKeys(JObject target, string[] keys, JToken value)
+        {
+            for (int i = 0; i < keys.Length; i++)
+            {
+                target[keys[i]] = i == 0 ? value : value.DeepClone();
+            }
+        }
         // Encode nodes are created with dynamic IDs across many workflow steps, so match them by their text instead. Snapshot, since enhancing adds nodes.
         foreach (JToken node in g.Workflow.Values().ToArray())
         {
-            if (!TryGetPromptInput(node, out JObject inputs, out string textKey, out string text))
+            if (!TryGetPromptInputs(node, out JObject inputs, out string[] textKeys, out string text))
             {
                 continue;
             }
@@ -650,19 +706,19 @@ public class PromptEnhancerExtension : Extension
                 continue;
             }
             JArray clip = inputs["clip"] as JArray;
-            if (text == global)
+            if (globalVariants.Contains(text))
             {
-                inputs[textKey] = enhance(global, clip);
+                setKeys(inputs, textKeys, enhance(text, clip, isGlobal: true));
             }
             // Swarm joins them as "{global} {section}", but the global text keeps whatever whitespace (eg a newline) preceded the section tag, so only match on the trimmed parts.
-            else if (global != "" && text.StartsWith(global) && suffixes.Contains(text[global.Length..].Trim()))
+            else if (globalVariants.FirstOrDefault(gv => gv != "" && text.StartsWith(gv) && suffixes.Contains(text[gv.Length..].Trim())) is string matchedGlobal)
             {
-                string suffix = text[global.Length..].Trim();
-                inputs[textKey] = Concat(g, enhance(global, clip), subPrompts.Contains(suffix) ? enhance(suffix, clip) : suffix);
+                string suffix = text[matchedGlobal.Length..].Trim();
+                setKeys(inputs, textKeys, Concat(g, enhance(matchedGlobal, clip, isGlobal: true), subPrompts.Contains(suffix) ? enhance(suffix, clip) : suffix));
             }
             else if (subPrompts.Contains(text))
             {
-                inputs[textKey] = enhance(text, clip);
+                setKeys(inputs, textKeys, enhance(text, clip));
             }
         }
         if (enhanced.Any())
@@ -785,21 +841,32 @@ public class PromptEnhancerExtension : Extension
 
     static HashSet<string> NonEmpty(IEnumerable<string> texts) => [.. texts.Select(t => t?.Trim()).Where(t => !string.IsNullOrEmpty(t))];
 
-    /// <summary>Gets the raw prompt text out of a text encode node, if it has one that hasn't already been replaced by a link.</summary>
-    static bool TryGetPromptInput(JToken node, out JObject inputs, out string textKey, out string text)
+    /// <summary>Gets the raw prompt text and input key(s) out of a text encode node (including CLIPTextEncodeSDXL's text_g/text_l), if it has one that hasn't already been replaced by a link.</summary>
+    static bool TryGetPromptInputs(JToken node, out JObject inputs, out string[] textKeys, out string text)
     {
-        (inputs, textKey, text) = (null, null, null);
-        if (node is not JObject obj || obj["inputs"] is not JObject nodeInputs)
+        (inputs, textKeys, text) = (null, null, null);
+        if (node is not JObject obj || obj["inputs"] is not JObject nodeInputs || nodeInputs["clip"] is not JArray)
         {
             return false;
         }
-        textKey = nodeInputs.ContainsKey("prompt") ? "prompt" : "text";
-        if (nodeInputs[textKey] is not JValue val || val.Type != JTokenType.String)
+        if (nodeInputs["prompt"] is JValue { Type: JTokenType.String } promptVal)
         {
-            return false;
+            (inputs, textKeys, text) = (nodeInputs, ["prompt"], $"{promptVal}");
+            return true;
         }
-        (inputs, text) = (nodeInputs, $"{val}");
-        return true;
+        if (nodeInputs["text"] is JValue { Type: JTokenType.String } textVal)
+        {
+            (inputs, textKeys, text) = (nodeInputs, ["text"], $"{textVal}");
+            return true;
+        }
+        if (nodeInputs["text_g"] is JValue { Type: JTokenType.String } textG)
+        {
+            string val = $"{textG}";
+            string[] keys = nodeInputs["text_l"] is JValue { Type: JTokenType.String } textL && $"{textL}" == val ? ["text_g", "text_l"] : ["text_g"];
+            (inputs, textKeys, text) = (nodeInputs, keys, val);
+            return true;
+        }
+        return false;
     }
 
     /// <summary>True if a node input key holds a text encoder filename (eg 'clip_name', 'clip_name1', or 'text_encoder' on LTXAVTextEncoderLoader).</summary>
@@ -832,9 +899,13 @@ public class PromptEnhancerExtension : Extension
         if (encoderChoice != UseModelEncoder)
         {
             JObject baseLoader = FindClipLoader(g, modelClip ?? g.CurrentTextEnc.Path);
-            string loader = g.CreateNode("CLIPLoader", new JObject()
+            string clipName = Program.T2IModelSets["Clip"].Models.TryGetValue(encoderChoice, out T2IModel encoderModel)
+                ? encoderModel.ToString(g.ModelFolderFormat)
+                : (string.IsNullOrEmpty(g.ModelFolderFormat) ? encoderChoice : encoderChoice.Replace("/", g.ModelFolderFormat));
+            string loaderType = encoderChoice.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ? "CLIPLoaderGGUF" : "CLIPLoader";
+            string loader = g.CreateNode(loaderType, new JObject()
             {
-                ["clip_name"] = encoderChoice,
+                ["clip_name"] = clipName,
                 // Load it the same way the diffusion model loads its own encoder, unless told otherwise.
                 ["type"] = g.UserInput.Get(EncoderType, null) ?? $"{baseLoader?["type"] ?? "stable_diffusion"}"
             });

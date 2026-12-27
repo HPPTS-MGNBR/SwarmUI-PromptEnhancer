@@ -417,24 +417,40 @@ class PromptEnhancerButton {
         });
     }
 
+    /** Fetches an image URL as a data URL, rejecting on HTTP, network, or read errors. */
+    async fetchDataUrl(src) {
+        let response = await fetch(src);
+        if (!response.ok) {
+            throw new Error(`Could not load image (${response.status} ${response.statusText}).`);
+        }
+        let blob = await response.blob();
+        return await new Promise((resolve, reject) => {
+            let reader = new FileReader();
+            reader.onloadend = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error('Could not read image data.'));
+            reader.readAsDataURL(blob);
+        });
+    }
+
     /** Describes the given image with the prompt upsampler, and replaces the prompt with the result. */
-    caption(src) {
+    async caption(src) {
         if (this.button.disabled) {
             return;
         }
         this.setBusy(true, '✨ Captioning...');
-        let send = (data) => {
-            makeWSRequest('PromptEnhancerCaptionImageWS', this.genInput({ pe_caption_image: data }), result => this.takeResult(result), 0, e => {
-                this.setBusy(false);
-                showError(e);
-            });
-        };
-        if (src.startsWith('data:')) {
-            send(src);
+        let data;
+        try {
+            data = src.startsWith('data:') ? src : await this.fetchDataUrl(src);
         }
-        else {
-            toDataURL(src, send);
+        catch (e) {
+            this.setBusy(false);
+            showError(e.message || `${e}`);
+            return;
         }
+        makeWSRequest('PromptEnhancerCaptionImageWS', this.genInput({ pe_caption_image: data }), result => this.takeResult(result), 0, e => {
+            this.setBusy(false);
+            showError(e);
+        });
     }
 
     /** Handles a server message: the workflow starting (starts the timer), or the result, which goes in the prompt box unless it was interrupted, with any prompt parser warnings shown. */
