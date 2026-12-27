@@ -802,6 +802,9 @@ public class PromptEnhancerExtension : Extension
         return true;
     }
 
+    /// <summary>True if a node input key holds a text encoder filename (eg 'clip_name', 'clip_name1', or 'text_encoder' on LTXAVTextEncoderLoader).</summary>
+    static bool IsClipNameInput(string name) => name.StartsWith("clip_name") || name == "text_encoder";
+
     /// <summary>Follows 'clip' inputs upstream from the given text encoder output, to the node that loads the encoder files. Null if it isn't a separate encoder loader (eg a checkpoint).</summary>
     static JObject FindClipLoader(WorkflowGenerator g, JArray clip)
     {
@@ -811,7 +814,7 @@ public class PromptEnhancerExtension : Extension
             {
                 return null;
             }
-            if (inputs.Properties().Any(p => p.Name.StartsWith("clip_name")))
+            if (inputs.Properties().Any(p => IsClipNameInput(p.Name)))
             {
                 return inputs;
             }
@@ -1307,7 +1310,7 @@ public class PromptEnhancerExtension : Extension
             clip = modelClip ?? g.CurrentTextEnc.Path;
             // Checked per encoder actually used: a base and a refiner model can have different ones.
             JObject loader = FindClipLoader(g, clip);
-            if (loader is null || !loader.Properties().Any(p => p.Name.StartsWith("clip_name") && IsGeneratorName($"{p.Value}")))
+            if (loader is null || !loader.Properties().Any(p => IsClipNameInput(p.Name) && IsGeneratorName($"{p.Value}")))
             {
                 throw new SwarmUserErrorException("Prompt Enhancer: the selected model's text encoder is not an LLM and cannot generate text. Pick an explicit LLM in '[PE] Prompt Upsampler'.");
             }

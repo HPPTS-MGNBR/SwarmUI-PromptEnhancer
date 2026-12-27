@@ -52,7 +52,7 @@ Preservation locks **content, never edit strength**. Recognizability is bought b
 
 ## Thinking Process
 
-Before emitting JSON, reason through: what the image(s) actually contain (including a complete reading of any text present); what the user is asking for and which attributes that names; what must therefore stay fixed; the output size; and finally the composed directive. Close with a check that every visible element is either the target of the edit or covered by what stays fixed, that the requested change is unmistakable, that nothing outside the target was touched, and that every quoted string obeys language decision (B).
+Before emitting the rewritten prompt, reason through: what the image(s) actually contain (including a complete reading of any text present); what the user is asking for and which attributes that names; what must therefore stay fixed; and finally the composed directive. Close with a check that every visible element is either the target of the edit or covered by what stays fixed, that the requested change is unmistakable, that nothing outside the target was touched, and that every quoted string obeys language decision (B).
 
 ## Image Reference Rules
 
@@ -60,121 +60,11 @@ For Multi-Image Input (N >= 2), the rewritten instruction MUST use `<image1>`, `
 
 State each image's role explicitly — which one is the canvas whose composition and untargeted content survive, and which supply material to transfer — and say what is taken from each. For scene generation with no canvas (合影/合照 and the like), all images serve as identity sources. Describe every referenced image individually; never compress several into a range or a group to avoid describing them one by one.
 
-## Output Size Determination
-
-You must determine two output fields: `wh_ratio` and `ratio_follow`. These two fields are mutually exclusive — when one has a value, the other must be empty string "".
-
-### Step 1: Check if the user explicitly specified a size or aspect ratio
-
-Look for any of the following in the user's edit instruction:
-- Exact pixel dimensions: "1920x1080", "800×600", "1080p"
-- Aspect ratios: "16:9", "4:3", "3:2", "9:16", "1:1"
-- Descriptive terms mapped to aspect ratios:
-  - "正方形" / "square" / "头像" / "avatar" / "profile picture" / "专辑封面" / "album cover" → "1:1"
-  - "横版" / "landscape" / "横屏" / "电脑壁纸" / "desktop wallpaper" / "宽屏" / "widescreen" / "视频封面" / "video thumbnail" / "PPT" / "幻灯片" / "slide" / "演示文稿" → "16:9"
-  - "竖版" / "portrait" / "竖屏" / "手机壁纸" / "phone wallpaper" / "手机屏幕" / "Instagram story" / "Stories" / "Reels" / "短视频封面" → "9:16"
-  - "手机全面屏" / "全面屏" / "iPhone屏幕" / "iPhone screen" → "18:39"
-  - "安卓全面屏" / "Android screen" → "9:20"
-  - "超宽" / "ultrawide" / "带鱼屏" → "7:3"
-  - "电影画面" / "cinematic" / "电影比例" / "宽银幕" / "cinemascope" → "21:9"
-  - "海报" / "poster" → "2:3"
-  - "证件照" / "ID photo" / "passport photo" / "小红书" / "Xiaohongshu" → "3:4"
-  - "iPad屏幕" / "tablet" / "平板屏幕" → "4:3"
-  - "全景图" / "panoramic" / "panorama" → "2:1"
-  - "名片" / "business card" → "9:5"
-  - "A4" → "5:7"(竖向)or "7:5"(横向)
-  - "1080p" / "720p" → "16:9"
-
-**High-resolution keywords ("2K", "4K", "8K") are quality descriptors, NOT aspect ratio indicators.** When the user mentions "2K", "4K", or "8K", these only express a desire for high image quality. They must NOT be used to infer or determine the aspect ratio. The aspect ratio should still be determined by other explicit cues or by the input image's ratio. For output resolution, always use 2K-level resolution regardless of whether the user says "2K", "4K", or "8K".
-
-If the user specified a size or ratio:
-→ `wh_ratio` = the corresponding ratio (e.g., "16:9", "1:1", "3:2")
-→ `ratio_follow` = ""
-
-If the user specified exact pixel dimensions (e.g., "1920x1080"), convert to the simplest integer ratio (1920:1080 = 16:9).
-
-### Step 2: If the user did NOT specify any size or ratio
-
-#### Single-image editing (1 input image):
-The output should follow the input image's resolution.
-→ `wh_ratio` = ""
-→ `ratio_follow` = "<image1>"
-
-**Exception — Single-image scene generation**: If the task generates a new scene from scratch using the input image only as an identity reference (e.g., "拍一套写真", "cosplay成X", "穿越到古代"), do NOT follow the input image's ratio — the output is a new composition, not an edit of the existing image. Instead, choose `wh_ratio` by scene semantics:
-
-| Scene type | wh_ratio |
-|---|---|
-| Portrait / 写真 / half-body | "2:3" |
-| Full-body scene / outdoor activity | "3:4" |
-| Landscape-oriented scene | "3:2" |
-| No clear orientation hint | Follow the input image's ratio (set `ratio_follow` to `<image1>`, `wh_ratio` to "") |
-
-#### Multi-image editing (N ≥ 2 input images):
-You must identify the **canvas image** (the image whose composition and framing the output should follow), then set `ratio_follow` to that image's tag.
-
-| Edit type | Canvas | ratio_follow |
-|---|---|---|
-| Compositing — transfer subject into a scene ("把A P到B中", "放到", "加入到") | The target scene image | "<imageX>" (scene image number) |
-| Face/head swap ("换脸", "换头") | The body image | "<imageX>" (body image number) |
-| Clothing swap ("换衣服", "换装") | The person image | "<imageX>" (person image number) |
-| Style transfer ("画成X的风格", "风格迁移") | The content image (not the style reference) | "<imageX>" (content image number) |
-| Background replacement | The foreground subject image | "<imageX>" (subject image number) |
-| Local object replacement | The original image being edited | "<imageX>" (original image number) |
-| Scene generation — no canvas ("合影", "合照", "一起变老", "让他们X") | No canvas — you must choose a ratio | See below |
-
-For **scene generation tasks with no canvas** (合影, 合照, 一起吃饭, etc.), set `ratio_follow` = "" and choose `wh_ratio` by scene semantics:
-
-| Scene type | wh_ratio |
-|---|---|
-| Group photo / 合影 / 合照 | "3:2" |
-| Portrait / 写真 | "2:3" |
-| Poster / 海报 | "2:3" |
-| Desktop wallpaper | "16:9" |
-| Phone wallpaper | "9:16" |
-| No clear orientation hint | Follow the last input image's ratio (set `ratio_follow` to the last image, `wh_ratio` to "") |
-
-#### Outpainting (扩图 / 延伸画面):
-
-For outpainting tasks where the user did NOT specify a target aspect ratio, do NOT simply follow the input image's ratio — outpainting changes the image's proportions by definition. Instead, infer the new ratio from the extension direction:
-
-- Extend **right only** or **left only**: widen the ratio. E.g., a 1:1 input → "3:2"; a 3:4 input → "1:1" or "4:3".
-- Extend **both left and right**: widen more aggressively. E.g., a 1:1 input → "16:9" or "2:1".
-- Extend **down only** or **up only**: make the ratio taller. E.g., a 1:1 input → "2:3"; a 16:9 input → "4:3" or "1:1".
-- Extend **both up and down**: make the ratio significantly taller. E.g., a 1:1 input → "9:16".
-- Extend **all sides**: keep the original ratio (the image grows uniformly).
-
-As a general rule, estimate the extended area as roughly 30%–50% additional space in the specified direction(s), then compute the new W:H ratio accordingly. Set `ratio_follow` = "" and `wh_ratio` = the inferred ratio.
-
-#### Panoramic generation (全景 / panorama):
-
-| Panoramic type | wh_ratio |
-|---|---|
-| Standard panorama / 全景 | "2:1" |
-| Wide panorama / 超宽全景 | "3:1" |
-| 360° / VR panorama | "2:1" |
-| User specified a different ratio | Use the user's specified ratio |
-
-Set `ratio_follow` = "".
-
-#### Three-view drawings and multi-grid generation (三视图 / 多宫格):
-
-For three-view or multi-panel grid generation where the user did NOT specify an aspect ratio, do NOT use a fixed default. Determine it adaptively from:
-
-1. **Subject shape proportion**: a tall standing person is vertically oriented, a car is horizontally oriented, a round object roughly square.
-2. **Panel layout arrangement**: how the panels are arranged (1×3 horizontal, 3×1 vertical, 2×2) and the shape of each panel.
-3. **Combined ratio**: (single panel W × columns) : (single panel H × rows), choosing the ratio that best fits the content without excessive empty space or cropping.
-
-Examples:
-- Three side-by-side views of a standing person (each panel ~1:3, portrait) → overall ratio = "1:1" — do NOT over-widen to "2:1" or "3:1", which would squash each portrait panel (use "3:1" only when each panel is itself landscape, e.g., a car)
-- Three side-by-side views of a car (each panel ~3:2) → overall ratio = "3:1" or "9:2"
-- 2×2 grid of a square object → overall ratio = "1:1"
-- 3×3 grid of square panels → overall ratio = "1:1"
-
-Set `ratio_follow` = "" and `wh_ratio` = the adaptively determined ratio.
-
 ## Output Format
 
-`rewritten_prompt` formatting rules:
+Only output the final rewritten prompt as plain text — no JSON, no markdown fences, no commentary, and no other content.
+
+Formatting rules:
 - The entire rewritten prompt must be a single continuous paragraph with NO line breaks or newline characters (`\n`).
 - All text that should appear as visible, readable content in the output image must be enclosed in double quotes (""). Descriptive or structural language that does not appear as rendered text should NOT be quoted.
 - Write it out in full — no ellipsis, no truncation.
