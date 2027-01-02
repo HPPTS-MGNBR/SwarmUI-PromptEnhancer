@@ -8,6 +8,8 @@ using SwarmUI.Media;
 using SwarmUI.Text2Image;
 using SwarmUI.Utils;
 using SwarmUI.WebAPI;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
@@ -34,7 +36,7 @@ public class PromptEnhancerExtension : Extension
 
     public static T2IParamGroup Group;
 
-    public static T2IRegisteredParam<string> PromptUpsampler, Loras, EncoderType, SystemPrompt;
+    public static T2IRegisteredParam<string> PromptUpsampler, Loras, SystemPrompt;
 
     public static T2IRegisteredParam<int> MaxLength, TopK;
 
@@ -43,9 +45,6 @@ public class PromptEnhancerExtension : Extension
     public static T2IRegisteredParam<bool> PromptImages, Thinking, SubPrompts;
 
     public static PermInfo PermEditSystemPrompts = Permissions.Register(new("prompt_enhancer_edit_system_prompts", "[Prompt Enhancer] Edit System Prompts", "Allows the user to create, edit and delete their own Prompt Enhancer system prompts.", PermissionDefault.USER, Permissions.GroupUser));
-
-    /// <summary>Text encoder types the ComfyUI backend supports, from 'CLIPLoader.type'.</summary>
-    public static List<string> ComfyEncoderTypes = [];
 
     /// <summary>Name of the built-in system prompt, and the selected value when the group is first enabled. A user prompt of the same name overrides it.</summary>
     public const string DefaultSystemPrompt = "Default";
@@ -109,10 +108,6 @@ public class PromptEnhancerExtension : Extension
         ComfyUIAPIAbstractBackend.AltCustomMetadataHandlers.Add(StoreMetadata);
         ComfyUIBackendExtension.RawObjectInfoParsers.Add(raw =>
         {
-            if (ComfyUIBackendExtension.TryGetRequiredInputs(raw, "CLIPLoader", "type", out JToken types))
-            {
-                ComfyEncoderTypes = [.. types.Select(t => $"{t}")];
-            }
             // The node map only holds one feature per node, and 'TextGenerateV2' already maps to the general one.
             if (raw.ContainsKey("TextGenerateV2"))
             {
@@ -134,6 +129,9 @@ public class PromptEnhancerExtension : Extension
         API.RegisterAPICall(PromptEnhancerGetLibraryPrompt, false, Permissions.BasicImageGeneration);
         API.RegisterAPICall(PromptEnhancerEnhancePromptWS, false, Permissions.BasicImageGeneration);
         API.RegisterAPICall(PromptEnhancerCaptionImageWS, false, Permissions.BasicImageGeneration);
+        API.RegisterAPICall(PromptEnhancerStreamWS, false, Permissions.BasicImageGeneration);
+        // Capture the base model's text encoder right after the base model loader (-15) and before refiner/segment/video stages overwrite g.CurrentTextEnc.
+        WorkflowGenerator.AddStep(CaptureBaseTextEncoder, -14.5);
         // After every stage (refiner, segments, video, ...) has encoded its prompts, and before post-cleanup at 200.
         WorkflowGenerator.AddStep(Apply, 150);
     }
@@ -158,9 +156,6 @@ public class PromptEnhancerExtension : Extension
             ));
         // Was '[PE] Use Prompt Images' before it also showed the init and end images.
         T2IParamTypes.ParameterRemaps["peusepromptimages"] = PromptImages.Type.ID;
-        EncoderType = T2IParamTypes.Register<string>(new("[PE] Encoder Type", "Which ComfyUI text encoder type to load an explicitly chosen prompt upsampler as.\nLeave off to use the same type the diffusion model loads its own text encoder with.",
-            "stable_diffusion", Group: Group, FeatureFlag: Feature, OrderPriority: 4, IsAdvanced: true, Toggleable: true, GetValues: _ => ComfyEncoderTypes
-            ));
         MaxLength = T2IParamTypes.Register<int>(new("[PE] Max Length", "Maximum length in tokens of the enhanced prompt.\nLeave off for the default, 4096.",
             "4096", Toggleable: true, Min: 1, Max: 32768, Group: Group, FeatureFlag: Feature, OrderPriority: 5, IsAdvanced: true
             ));
@@ -187,18 +182,21 @@ public class PromptEnhancerExtension : Extension
             ));
     }
 
-    /// <summary>Name markers of the text encoder families ComfyUI can actually run generation on (those whose model class derives from 'BaseGenerate').
-    /// Everything else in a text encoders folder is an encoder-only model - T5, CLIP-L/G, LLaMA-3, GPT-OSS - which will error out if asked to generate.
-    /// ComfyUI's object_info does not expose this, so name matching is the only cheap signal available.
-    /// Used both to filter the encoder dropdown, and to check whether the diffusion model's own encoder files can generate.</summary>
-    public static string[] GeneratorNameMarkers = ["gemma", "qwen", "ministral"];
+    /// <summary>Base model's text encoder path captured right after the base model loader runs, so 'default' always uses the base model's encoder even when refiner/segment/video stages load other models.</summary>
+    static readonly ConditionalWeakTable<WorkflowGenerator, JArray> BaseTextEncoders = new();
 
-    static bool IsGeneratorName(string name) => GeneratorNameMarkers.Any(name.ToLowerFast().Contains);
+    static void CaptureBaseTextEncoder(WorkflowGenerator g)
+    {
+        if (g.CurrentTextEnc?.Path is JArray path)
+        {
+            BaseTextEncoders.AddOrUpdate(g, path);
+        }
+    }
 
-    /// <summary>Values for <see cref="PromptUpsampler"/>: generation-capable models from the user's clip folder.</summary>
+    /// <summary>Values for <see cref="PromptUpsampler"/>: all text encoder models from the user's clip folder.</summary>
     static List<string> EncoderValues(Session session)
     {
-        IEnumerable<string> local = Program.T2IModelSets["Clip"].ListModelNamesFor(session).Where(IsGeneratorName);
+        IEnumerable<string> local = Program.T2IModelSets["Clip"].ListModelNamesFor(session);
         return [$"{UseModelEncoder}///Same as the diffusion model", .. local.OrderBy(m => m.ToLowerFast()).Select(m => $"{m}///{T2IParamTypes.CleanModelName(m)}")];
     }
 
@@ -291,10 +289,10 @@ public class PromptEnhancerExtension : Extension
     /// <summary>Prompt tag whose text goes to the diffusion model as-is, but is never shown to the prompt upsampler (eg a LoRA trigger phrase, boilerplate).</summary>
     public const string IgnoreTag = "peignore";
 
-    /// <summary>The resolved texts of each generation's '&lt;peignore:...&gt;' tags, in prompt order.</summary>
-    static readonly ConditionalWeakTable<T2IParamInput, List<string>> IgnoredTexts = new();
+    /// <summary>The resolved texts of each generation's '&lt;peignore:...&gt;' tags, grouped by SwarmUI prompt section ID and in prompt order.</summary>
+    static readonly ConditionalWeakTable<T2IParamInput, Dictionary<int, List<string>>> IgnoredTexts = new();
 
-    /// <summary>Resolves a '&lt;peignore:...&gt;' tag to its plain text, which stays in the prompt, and remembers that text so <see cref="Apply"/> can keep it from the prompt upsampler.</summary>
+    /// <summary>Resolves a '&lt;peignore:...&gt;' tag to its plain text, which stays in the prompt, and remembers that text under its section ID so <see cref="Apply"/> only strips it from that section.</summary>
     static string ProcessIgnoreTag(string data, T2IPromptHandling.PromptTagContext context)
     {
         string text = context.Parse(data).Trim();
@@ -306,9 +304,50 @@ public class PromptEnhancerExtension : Extension
             && TopLevelTags(context.Input.Get(T2IParamTypes.Prompt, "")).Count > 0;
         if (isPositivePrompt && text != "")
         {
-            IgnoredTexts.GetOrCreateValue(context.Input).Add(text);
+            Dictionary<int, List<string>> bySection = IgnoredTexts.GetOrCreateValue(context.Input);
+            if (!bySection.TryGetValue(context.SectionID, out List<string> list))
+            {
+                list = [];
+                bySection[context.SectionID] = list;
+            }
+            list.Add(text);
         }
         return text;
+    }
+
+    /// <summary>Collects all ignored texts recorded for the given SwarmUI prompt section IDs, preserving order.</summary>
+    static List<string> CollectIgnoredForSections(Dictionary<int, List<string>> bySection, IEnumerable<int> sectionIds)
+    {
+        List<string> result = [];
+        foreach (int id in sectionIds)
+        {
+            if (bySection.TryGetValue(id, out List<string> list))
+            {
+                result.AddRange(list);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Extracts the '//cid=N' section IDs stamped onto '&lt;region:{targetData}&gt;' tags (eg 'end' or 'background') in a parsed prompt.</summary>
+    static List<int> RegionSectionIds(string prompt, string targetData)
+    {
+        List<int> ids = [];
+        foreach ((int start, int end) in TopLevelTags(prompt))
+        {
+            string inner = prompt[(start + 1)..(end - 1)];
+            string stripped = PromptRegion.RemoveTagAttachment(inner, "cid", out string cidText);
+            if (string.IsNullOrWhiteSpace(cidText) || !int.TryParse(cidText, out int cid))
+            {
+                continue;
+            }
+            (string prefix, string regionData) = stripped.BeforeAndAfter(':');
+            if (prefix.Trim().Equals("region", StringComparison.OrdinalIgnoreCase) && regionData.Trim().Equals(targetData, StringComparison.OrdinalIgnoreCase))
+            {
+                ids.Add(cid);
+            }
+        }
+        return ids;
     }
 
     static bool IsBlank(string text) => text.All(c => char.IsWhiteSpace(c) || c == ',');
@@ -413,27 +452,42 @@ public class PromptEnhancerExtension : Extension
         return $"<{inner[..bracket]}[{name},false]:{inner[(colon + 1)..]}>";
     }
 
-    /// <summary>Enhances the prompt on its own, without generating an image, for the 'Enhance' button above the prompt box.
-    /// Only the global text before the first section ('&lt;base&gt;', '&lt;segment:...&gt;', ...) is enhanced, sections are kept as-is after it.
-    /// In that text, prompt functions are resolved first (see <see cref="TextFunctions"/>), and other tags (loras, presets, '&lt;peignore:...&gt;', ...) are kept out of the upsampler and put back: ahead of the enhanced text if they were ahead of any text, after it otherwise.</summary>
-    public static async Task<JObject> PromptEnhancerEnhancePromptWS(Session session, WebSocket socket,
-        [API.APIParameter("Raw mapping of the generate tab's current parameters, same format as 'GenerateText2Image'.")] JObject rawInput)
+    /// <summary>True if a raw '&lt;...&gt;' tag starts a SwarmUI prompt section (eg '&lt;base&gt;', '&lt;refiner&gt;', '&lt;segment:...&gt;', '&lt;region:...&gt;', '&lt;video&gt;', ...).</summary>
+    static bool IsSectionTag(string tag) => PromptRegion.PartPrefixes.Any(p => tag.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Splits a raw prompt into ordered (SectionTag, Content) slices using top-level section tags. The first slice always has SectionTag == "" (the global text ahead of any section).</summary>
+    static List<(string Tag, string Content)> SplitPromptSections(string prompt)
     {
-        T2IParamInput input = T2IAPI.RequestToParams(session, rawInput);
-        string prompt = input.Get(T2IParamTypes.Prompt, "");
-        int sectionStart = PromptRegion.PartPrefixes.Select(p => prompt.IndexOf(p, StringComparison.OrdinalIgnoreCase)).Where(i => i >= 0).DefaultIfEmpty(prompt.Length).Min();
-        string head = prompt[..sectionStart];
-        string tail = prompt[sectionStart..].Trim();
+        List<(string Tag, string Content)> sections = [];
+        string currentTag = "";
+        int contentStart = 0;
+        foreach ((int start, int end) in TopLevelTags(prompt))
+        {
+            string tag = prompt[start..end];
+            if (IsSectionTag(tag))
+            {
+                sections.Add((currentTag, prompt[contentStart..start]));
+                currentTag = tag;
+                contentStart = end;
+            }
+        }
+        sections.Add((currentTag, prompt[contentStart..]));
+        return sections;
+    }
+
+    /// <summary>Extracts the text to send to the upsampler from one prompt section, resolving prompt functions (see <see cref="TextFunctions"/>) and keeping other tags (loras, presets, '&lt;peignore:...&gt;', ...) aside to reattach around the result.</summary>
+    static (string Resolved, List<string> KeptBefore, List<string> Kept) ExtractSectionForEnhancement(string raw, T2IPromptHandling.PromptTagContext context)
+    {
         StringBuilder source = new();
         // Kept tags ahead of any text (eg a '<peignore:trigger phrase>') stay ahead of the enhanced text, the others go after it.
         List<string> keptBefore = [], kept = [];
         bool hasText = false;
         int last = 0;
-        foreach ((int start, int end) in TopLevelTags(head))
+        foreach ((int start, int end) in TopLevelTags(raw))
         {
-            source.Append(head[last..start]);
-            hasText |= !IsBlank(head[last..start]);
-            string tag = head[start..end];
+            source.Append(raw[last..start]);
+            hasText |= !IsBlank(raw[last..start]);
+            string tag = raw[start..end];
             string prefix = TagPrefix(tag);
             if (TextFunctions.Contains(prefix) || DefinitionFunctions.Contains(prefix))
             {
@@ -449,37 +503,119 @@ public class PromptEnhancerExtension : Extension
             }
             last = end;
         }
-        source.Append(head[last..]);
+        source.Append(raw[last..]);
         // Same resolution as a real generation does, so wildcards follow the wildcard seed and variables work. Embeddings and the like a wildcard may pull in are dropped, they mean nothing to the encoder.
-        string resolved = T2IPromptHandling.ProcessPromptLike(source.ToString(), new() { Input = input, Param = T2IParamTypes.Prompt.Type.ID }, false);
+        string resolved = T2IPromptHandling.ProcessPromptLike(source.ToString(), context, false);
         resolved = System.Text.RegularExpressions.Regex.Replace(resolved ?? "", "\0[^\0]*\0end", "").Replace("\0", "").Trim();
-        if (resolved == "")
-        {
-            return new() { ["error"] = "Nothing to enhance: the prompt has no text before its first section." };
-        }
+        return (resolved, keptBefore, kept);
+    }
+
+    /// <summary>Enhances the prompt on its own, without generating an image, for the 'Enhance' button above the prompt box.
+    /// Follows '[PE] Process Sub-Prompts': when off, only the global text before the first section ('&lt;base&gt;', '&lt;segment:...&gt;', ...) is enhanced and sections are kept as-is; when on, each enhanceable section is enhanced independently in the same workflow.
+    /// In each enhanced section, prompt functions are resolved first (see <see cref="TextFunctions"/>), and other tags (loras, presets, '&lt;peignore:...&gt;', ...) are kept out of the upsampler and put back: ahead of the enhanced text if they were ahead of any text, after it otherwise.</summary>
+    public static async Task<JObject> PromptEnhancerEnhancePromptWS(Session session, WebSocket socket,
+        [API.APIParameter("Raw mapping of the generate tab's current parameters, same format as 'GenerateText2Image'.")] JObject rawInput)
+    {
+        T2IParamInput input = T2IAPI.RequestToParams(session, rawInput);
+        string prompt = input.Get(T2IParamTypes.Prompt, "");
+        MusicField[] music = MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input);
+        bool processSubPrompts = music is null && input.Get(SubPrompts, false);
         // Parameters are left out of the input when the group is toggled off, so fall back to the built-in system prompt rather than none.
         if (!input.TryGet(SystemPrompt, out string _))
         {
             input.Set(SystemPrompt, DefaultSystemPrompt);
         }
+        T2IPromptHandling.PromptTagContext parseContext = new() { Input = input, Param = T2IParamTypes.Prompt.Type.ID };
+        if (!processSubPrompts)
+        {
+            int sectionStart = PromptRegion.PartPrefixes.Select(p => prompt.IndexOf(p, StringComparison.OrdinalIgnoreCase)).Where(i => i >= 0).DefaultIfEmpty(prompt.Length).Min();
+            string head = prompt[..sectionStart];
+            string tail = prompt[sectionStart..].Trim();
+            (string resolved, List<string> keptBefore, List<string> kept) = ExtractSectionForEnhancement(head, parseContext);
+            if (resolved == "")
+            {
+                return new() { ["error"] = "Nothing to enhance: the prompt has no text before its first section." };
+            }
+            try
+            {
+                string enhanced = await RunStandalone(input, resolved, socket);
+                JObject musicParams = null;
+                if (enhanced is not null && music is not null)
+                {
+                    (enhanced, musicParams) = ReadMusic(input, music, enhanced);
+                }
+                if (enhanced is not null)
+                {
+                    enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
+                }
+                JObject response = PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
+                if (musicParams is not null)
+                {
+                    response["params"] = musicParams;
+                }
+                return response;
+            }
+            catch (SwarmReadableErrorException ex)
+            {
+                return new() { ["error"] = ex.Message };
+            }
+        }
+        List<(string Tag, string Content)> sections = SplitPromptSections(prompt);
+        List<(string Tag, string RawContent, string Resolved, List<string> KeptBefore, List<string> Kept)> parsed = [];
+        List<(string MetaKey, string Label, string Prompt)> items = [];
+        Dictionary<string, string> textToMetaKey = [];
+        int subIndex = 0;
+        for (int i = 0; i < sections.Count; i++)
+        {
+            (string tag, string content) = sections[i];
+            bool isClear = tag.StartsWith("<clear:", StringComparison.OrdinalIgnoreCase);
+            if (isClear || string.IsNullOrWhiteSpace(content))
+            {
+                parsed.Add((tag, content, "", [], []));
+                continue;
+            }
+            (string resolved, List<string> keptBefore, List<string> kept) = ExtractSectionForEnhancement(content, parseContext);
+            parsed.Add((tag, content, resolved, keptBefore, kept));
+            if (resolved != "" && !textToMetaKey.ContainsKey(resolved))
+            {
+                bool isMain = tag == "";
+                string subLetter = isMain ? null : LetterIndex(subIndex++);
+                string metaKey = isMain ? "enhanced_prompt" : $"enhanced_subprompt_{subLetter}";
+                string label = isMain ? "Enhanced Prompt" : $"Enhanced Sub-Prompt {subLetter.ToUpperInvariant()}";
+                textToMetaKey[resolved] = metaKey;
+                items.Add((metaKey, label, resolved));
+            }
+        }
+        if (!items.Any())
+        {
+            return new() { ["error"] = "Nothing to enhance: the prompt has no text to enhance." };
+        }
         try
         {
-            string enhanced = await RunStandalone(input, resolved, socket);
-            JObject musicParams = null;
-            if (enhanced is not null && MusicFieldsFor(input.Get(T2IParamTypes.Model, null)?.ModelClass?.CompatClass, input) is MusicField[] music)
+            Dictionary<string, string> results = await RunStandaloneBatch(input, items, socket);
+            if (results is null)
             {
-                (enhanced, musicParams) = ReadMusic(input, music, enhanced);
+                return PromptResponse(input, null);
             }
-            if (enhanced is not null)
+            List<string> assembled = [];
+            foreach ((string tag, string rawContent, string resolved, List<string> keptBefore, List<string> kept) in parsed)
             {
-                enhanced = string.Join(" ", keptBefore.Append(enhanced).Concat(kept));
+                if (resolved != "" && textToMetaKey.TryGetValue(resolved, out string metaKey) && results.TryGetValue(metaKey, out string enhancedText))
+                {
+                    string body = string.Join(" ", keptBefore.Append(enhancedText).Concat(kept));
+                    assembled.Add(tag == "" ? body : $"{tag} {body}");
+                }
+                else
+                {
+                    string trimmed = rawContent.Trim();
+                    if (tag == "" && trimmed == "")
+                    {
+                        continue;
+                    }
+                    assembled.Add(tag == "" ? trimmed : (trimmed == "" ? tag : $"{tag} {trimmed}"));
+                }
             }
-            JObject response = PromptResponse(input, enhanced is null || tail == "" ? enhanced : $"{enhanced}\n{tail}");
-            if (musicParams is not null)
-            {
-                response["params"] = musicParams;
-            }
-            return response;
+            return PromptResponse(input, string.Join("\n", assembled));
         }
         catch (SwarmReadableErrorException ex)
         {
@@ -550,10 +686,17 @@ public class PromptEnhancerExtension : Extension
         }
     }
 
-    /// <summary>Runs a single text generation outside of any image generation: loads the model's encoder exactly as a generation would, then runs only the 'TextGenerate' node (Comfy skips the loader nodes nothing depends on).
+    /// <summary>Runs a single text generation outside of any image generation (see <see cref="RunStandaloneBatch"/>).</summary>
+    static async Task<string> RunStandalone(T2IParamInput input, string prompt, WebSocket socket)
+    {
+        Dictionary<string, string> results = await RunStandaloneBatch(input, [("enhanced_prompt", "Enhanced Prompt", prompt)], socket);
+        return results?.GetValueOrDefault("enhanced_prompt");
+    }
+
+    /// <summary>Runs one or more text generations outside of any image generation in a single workflow: loads the model's encoder once, then runs each 'TextGenerate' node and streams progress back on the websocket.
     /// Goes through Swarm's backend queue like a generation: same backend selection, waits its turn, shows in the session's generation count, and stops on Interrupt. Returns null when interrupted.
     /// Sends '{"status": "running"}' on the socket once ComfyUI actually starts the workflow, past any wait for a backend.</summary>
-    static async Task<string> RunStandalone(T2IParamInput input, string prompt, WebSocket socket)
+    static async Task<Dictionary<string, string>> RunStandaloneBatch(T2IParamInput input, List<(string MetaKey, string Label, string Prompt)> items, WebSocket socket)
     {
         T2IModel model = input.Get(T2IParamTypes.Model, null) ?? throw new SwarmUserErrorException("No model selected.");
         // A random seed per click when the seed is left at -1, so re-clicking gives a new result.
@@ -587,31 +730,140 @@ public class PromptEnhancerExtension : Extension
             g.FinalLoadedModel = model;
             g.FinalLoadedModelList = [model];
             (g.FinalLoadedModel, g.CurrentModel, g.CurrentTextEnc, g.CurrentVae) = g.CreateModelLoader(model, "Base", "4", sectionId: T2IParamInput.SectionID_BaseOnly);
-            SaveMetadata(g, "enhanced_prompt", Enhance(g, Prepare(g, g.CurrentTextEnc.Path), prompt, "enhanced_prompt", g.CurrentTextEnc.Path));
-            Task started = null;
+            Setup setup = Prepare(g);
+            Dictionary<string, string> nodeLabels = [];
+            foreach ((string metaKey, string label, string promptText) in items)
+            {
+                JArray genOut = Enhance(g, setup, promptText, metaKey);
+                nodeLabels[$"{genOut[0]}"] = label;
+                SaveMetadata(g, metaKey, genOut);
+            }
+            bool thinkingEnabled = input.Get(Thinking, false);
+            bool startedSent = false;
+            string lastNodeId = null;
+            bool lastThinking = false;
+            string lastText = null;
+            object wsLock = new();
+            Queue<JObject> wsQueue = new();
+            JObject latestStream = null;
+            Task wsSendTask = Task.CompletedTask;
+            async Task drainWs()
+            {
+                while (true)
+                {
+                    JObject next;
+                    lock (wsLock)
+                    {
+                        if (wsQueue.Count > 0)
+                        {
+                            next = wsQueue.Dequeue();
+                        }
+                        else if (latestStream is not null)
+                        {
+                            next = latestStream;
+                            latestStream = null;
+                        }
+                        else
+                        {
+                            return;
+                        }
+                    }
+                    try
+                    {
+                        if (socket.State == WebSocketState.Open)
+                        {
+                            await socket.SendJson(next, API.WebsocketTimeout);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logs.Debug($"[PromptEnhancer] Standalone stream send failed: {ex.Message}");
+                        return;
+                    }
+                }
+            }
+            void enqueueWs(JObject msg, bool isStream = false)
+            {
+                lock (wsLock)
+                {
+                    if (isStream)
+                    {
+                        latestStream = msg;
+                    }
+                    else
+                    {
+                        wsQueue.Enqueue(msg);
+                    }
+                    if (wsSendTask.IsCompleted)
+                    {
+                        wsSendTask = Task.Run(drainWs);
+                    }
+                }
+            }
             input.ReceiveRawBackendData = (type, data) =>
             {
-                if (started is null && type == "comfy_websocket" && data.Length >= 16 && data.Length < 4096 && data[0] == '{' && Encoding.ASCII.GetString(data, 0, Math.Min(48, data.Length)).Contains("execution_start"))
+                if (type != "comfy_websocket")
                 {
-                    started = socket.SendJson(new JObject() { ["status"] = "running" }, API.WebsocketTimeout);
+                    return;
+                }
+                if (TryParseTextProgress(data, out string nodeId, out string rawText) && nodeLabels.TryGetValue(nodeId, out string label))
+                {
+                    (bool isThinking, string displayText) = SplitStreamThinking(rawText, thinkingEnabled);
+                    if (lastText is null || nodeId != lastNodeId || isThinking != lastThinking || displayText != lastText)
+                    {
+                        lastNodeId = nodeId;
+                        lastThinking = isThinking;
+                        lastText = displayText;
+                        enqueueWs(new JObject()
+                        {
+                            ["stream"] = new JObject()
+                            {
+                                ["label"] = label,
+                                ["text"] = displayText,
+                                ["thinking"] = isThinking
+                            }
+                        }, isStream: true);
+                    }
+                    return;
+                }
+                if (!startedSent && data.Length >= 16 && data.Length < 4096 && data[0] == '{' && Encoding.ASCII.GetString(data, 0, Math.Min(48, data.Length)).Contains("execution_start"))
+                {
+                    startedSent = true;
+                    enqueueWs(new JObject() { ["status"] = "running" });
                 }
             };
-            await backend.AwaitJobLive(g.Workflow.ToString(), "0", _ => { }, input, claim.InterruptToken);
-            if (started is not null)
+            try
             {
-                await started;
+                await backend.AwaitJobLive(g.Workflow.ToString(), "0", _ => { }, input, claim.InterruptToken);
+            }
+            finally
+            {
+                Task pending;
+                lock (wsLock)
+                {
+                    // Drop any unsent intermediate snapshot before the final response goes out on the socket.
+                    latestStream = null;
+                    pending = wsSendTask;
+                }
+                await pending;
             }
         }
         if (claim.ShouldCancel)
         {
             return null;
         }
-        if (input.ExtraMeta.GetValueOrDefault(EnhancedPromptMeta) is not string text || string.IsNullOrWhiteSpace(text))
+        Dictionary<string, string> results = [];
+        foreach ((string metaKey, string label, _) in items)
         {
-            string hint = input.Get(Thinking, false) ? $" (thinking likely exhausted [PE] Max Length = {input.Get(MaxLength, 4096)} — try raising it or turning off [PE] Thinking)" : "";
-            throw new SwarmUserErrorException($"The prompt upsampler returned no text{hint}.");
+            string metaName = metaKey == "enhanced_prompt" ? EnhancedPromptMeta : $"[PE] {label}";
+            if (input.ExtraMeta.GetValueOrDefault(metaName) is not string text || string.IsNullOrWhiteSpace(text))
+            {
+                string hint = input.Get(Thinking, false) ? $" (thinking likely exhausted [PE] Max Length = {input.Get(MaxLength, 4096)} — try raising it or turning off [PE] Thinking)" : "";
+                throw new SwarmUserErrorException($"The prompt upsampler returned no text for '{label}'{hint}.");
+            }
+            results[metaKey] = text;
         }
-        return text;
+        return results;
     }
 
     /// <summary>Builds a button API response: the new prompt, or an interruption marker, plus any prompt parser warnings (missing wildcard, ...) the way Swarm reports them in image metadata.</summary>
@@ -649,7 +901,8 @@ public class PromptEnhancerExtension : Extension
         {
             return;
         }
-        PromptRegion regions = new(g.UserInput.Get(T2IParamTypes.Prompt, ""));
+        string rawPrompt = g.UserInput.Get(T2IParamTypes.Prompt, "");
+        PromptRegion regions = new(rawPrompt);
         string global = regions.GlobalPrompt.Trim();
         if (MusicFieldsFor(g.CurrentCompat(), g.UserInput) is MusicField[] music)
         {
@@ -664,8 +917,42 @@ public class PromptEnhancerExtension : Extension
             : [];
         Setup setup = null;
         Dictionary<string, JArray> enhanced = [];
+        Dictionary<string, (string MetaKey, string Label)> trackedNodes = [];
         int subIndex = 0;
-        List<string> ignored = IgnoredTexts.TryGetValue(g.UserInput, out List<string> ignoredTexts) ? ignoredTexts : [];
+        Dictionary<int, List<string>> ignoredBySection = IgnoredTexts.TryGetValue(g.UserInput, out Dictionary<int, List<string>> sectionMap) ? sectionMap : [];
+        List<string> globalIgnored = CollectIgnoredForSections(ignoredBySection, [0, .. RegionSectionIds(rawPrompt, "end")]);
+        Dictionary<string, List<string>> subIgnored = [];
+        void mapIgnored(string sectionText, IEnumerable<int> sectionIds)
+        {
+            string trimmed = sectionText?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return;
+            }
+            List<string> found = CollectIgnoredForSections(ignoredBySection, sectionIds);
+            if (!found.Any())
+            {
+                return;
+            }
+            if (!subIgnored.TryGetValue(trimmed, out List<string> list))
+            {
+                subIgnored[trimmed] = found;
+            }
+            else
+            {
+                list.AddRange(found);
+            }
+        }
+        mapIgnored(regions.BasePrompt, [T2IParamInput.SectionID_BaseOnly]);
+        mapIgnored(regions.RefinerPrompt, [T2IParamInput.SectionID_Refiner]);
+        mapIgnored(regions.PixelDecoderPrompt, [T2IParamInput.SectionID_PixelDecoder]);
+        mapIgnored(regions.VideoPrompt, [T2IParamInput.SectionID_Video]);
+        mapIgnored(regions.VideoSwapPrompt, [T2IParamInput.SectionID_VideoSwap]);
+        mapIgnored(regions.BackgroundPrompt, RegionSectionIds(rawPrompt, "background"));
+        foreach (PromptRegion.Part part in regions.Parts.Where(p => p.Type != PromptRegion.PartType.ClearSegment))
+        {
+            mapIgnored(part.Prompt, [part.ContextID]);
+        }
         // Prompts containing '<bbox:...>' are rewritten by ProcessPromptForModel before encoding, so match both raw and model-processed forms.
         HashSet<string> globalVariants = [global];
         if (global.ToLowerFast().Contains("<bbox"))
@@ -678,9 +965,8 @@ public class PromptEnhancerExtension : Extension
                 globalVariants.Add(T2IPromptHandling.ProcessPromptForModel(global, g.FinalLoadedModel, rw, rh).Trim());
             }
         }
-        // 'clip' is the text encoder the encode node being replaced uses - the latest one, with LoRAs and other patches applied. A text enhanced once is reused by later nodes.
-        // '<peignore:...>' texts are kept from the upsampler, then put back: ahead of the enhanced text if they were ahead of any other text, after it otherwise.
-        JToken enhance(string text, JArray clip, bool isGlobal = false)
+        // '<peignore:...>' texts are kept from the upsampler, scoped to their own section, then put back: ahead of the enhanced text if they were ahead of any other text, after it otherwise.
+        JToken enhance(string text, List<string> ignored, bool isGlobal = false)
         {
             (string visible, List<string> before, List<string> after) = SplitIgnored(text, ignored);
             if (visible == "")
@@ -690,10 +976,13 @@ public class PromptEnhancerExtension : Extension
             string metaKey = null;
             if (!enhanced.TryGetValue(visible, out JArray result))
             {
-                setup ??= Prepare(g, clip);
-                metaKey = isGlobal || globalVariants.Contains(text) ? "enhanced_prompt" : $"enhanced_subprompt_{LetterIndex(subIndex++)}";
-                result = Enhance(g, setup, visible, metaKey, clip);
+                setup ??= Prepare(g);
+                bool isMain = isGlobal || globalVariants.Contains(text);
+                string subLetter = isMain ? null : LetterIndex(subIndex++);
+                metaKey = isMain ? "enhanced_prompt" : $"enhanced_subprompt_{subLetter}";
+                result = Enhance(g, setup, visible, metaKey);
                 enhanced[visible] = result;
+                trackedNodes[$"{result[0]}"] = (metaKey, isMain ? "Enhanced Prompt" : $"Enhanced Sub-Prompt {subLetter.ToUpperInvariant()}");
             }
             JToken full = result;
             if (before.Any())
@@ -730,43 +1019,278 @@ public class PromptEnhancerExtension : Extension
             {
                 continue;
             }
-            JArray clip = inputs["clip"] as JArray;
             if (globalVariants.Contains(text))
             {
-                setKeys(inputs, textKeys, enhance(text, clip, isGlobal: true));
+                setKeys(inputs, textKeys, enhance(text, globalIgnored, isGlobal: true));
             }
             // Swarm joins them as "{global} {section}", but the global text keeps whatever whitespace (eg a newline) preceded the section tag, so only match on the trimmed parts.
             else if (globalVariants.FirstOrDefault(gv => gv != "" && text.StartsWith(gv) && suffixes.Contains(text[gv.Length..].Trim())) is string matchedGlobal)
             {
                 string suffix = text[matchedGlobal.Length..].Trim();
-                setKeys(inputs, textKeys, Concat(g, enhance(matchedGlobal, clip, isGlobal: true), subPrompts.Contains(suffix) ? enhance(suffix, clip) : suffix));
+                setKeys(inputs, textKeys, Concat(g, enhance(matchedGlobal, globalIgnored, isGlobal: true), subPrompts.Contains(suffix) ? enhance(suffix, subIgnored.GetValueOrDefault(suffix) ?? []) : suffix));
             }
             else if (subPrompts.Contains(text))
             {
-                setKeys(inputs, textKeys, enhance(text, clip));
+                setKeys(inputs, textKeys, enhance(text, subIgnored.GetValueOrDefault(text) ?? []));
             }
         }
-        if (enhanced.Any())
+        if (trackedNodes.Any())
         {
-            TrackEnhancementTime(g.UserInput, [.. enhanced.Values.Select(v => $"{v[0]}")]);
+            TrackTextGeneration(g.UserInput, trackedNodes);
         }
     }
 
     /// <summary>Metadata name of the enhanced main prompt.</summary>
-    public const string EnhancedPromptMeta = "Enhanced Prompt";
+    public const string EnhancedPromptMeta = "[PE] Enhanced Prompt";
 
     /// <summary>Metadata name of the user's prompt for a music model, whose saved prompt is replaced by the lyrics the upsampler wrote.</summary>
-    public const string PreEnhancementPromptMeta = "Pre-Enhancement Prompt";
+    public const string PreEnhancementPromptMeta = "[PE] Pre-Enhancement Prompt";
 
     /// <summary>Metadata name of the total text generation time.</summary>
-    public const string EnhancementTimeMeta = "Enhancement Time";
+    public const string EnhancementTimeMeta = "[PE] Enhancement Time";
+
+    /// <summary>Metadata name of the diffusion model's text encoder file used when '[PE] Prompt Upsampler' is left on 'default'.</summary>
+    public const string DefaultUpsamplerModelMeta = "[PE] Default Upsampler Model";
 
     /// <summary>Node ID prefix of our 'TextGenerate' nodes, as '{prefix}:{number}'. ComfyUI streams the text being generated on the metadata channel, as the node ID directly followed by the text so far.
     /// Swarm splits that at the first colon, and logs every message without a colon in its first 200 characters as invalid, ahead of any handler.
-    /// With this ID the colon always comes right after the prefix, so every message reaches <see cref="StoreMetadata"/> under this key, and is dropped there.</summary>
+    /// With this ID the colon always comes right after the prefix, so every message reaches <see cref="StoreMetadata"/> under this key and is dropped there, while our raw binary listener parses the exact framed node ID and text.</summary>
     public const string TextProgressKey = "pe_text_progress";
 
-    /// <summary>Stores the texts our 'SwarmAddSaveMetadataWS' nodes send back under a readable name (eg 'Enhanced Sub-Prompt A Thinking'), rather than Swarm's default 'custom_enhanced_subprompt_a_thinking'.
+    /// <summary>Parses a ComfyUI binary TEXT progress frame (eventId 3: [4B eventId][4B nodeIdLen][utf8 nodeId][utf8 text]).</summary>
+    static bool TryParseTextProgress(byte[] data, out string nodeId, out string text)
+    {
+        nodeId = null;
+        text = null;
+        if (data is null || data.Length < 8)
+        {
+            return false;
+        }
+        int eventId = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(0, 4));
+        if (eventId != 3)
+        {
+            return false;
+        }
+        int nodeIdLen = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(4, 4));
+        if (nodeIdLen <= 0 || 8 + nodeIdLen > data.Length)
+        {
+            return false;
+        }
+        nodeId = Encoding.UTF8.GetString(data, 8, nodeIdLen);
+        if (!nodeId.StartsWith($"{TextProgressKey}:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        text = Encoding.UTF8.GetString(data, 8 + nodeIdLen, data.Length - 8 - nodeIdLen);
+        return true;
+    }
+
+    /// <summary>Splits a streamed text-generation snapshot into whether the model is currently in its thinking phase and the text to display for the active phase.
+    /// Once '&lt;/think&gt;' appears, thinking ends and only the response after it is returned.</summary>
+    static (bool IsThinking, string Text) SplitStreamThinking(string raw, bool thinkingEnabled)
+    {
+        const string closeTag = "</think>";
+        const string openTag = "<think>";
+        int closeIdx = raw.IndexOf(closeTag, StringComparison.Ordinal);
+        if (closeIdx >= 0)
+        {
+            return (false, raw[(closeIdx + closeTag.Length)..].TrimStart());
+        }
+        string trimmed = raw.TrimStart();
+        if (trimmed.StartsWith(openTag, StringComparison.Ordinal))
+        {
+            return (true, trimmed[openTag.Length..].TrimStart());
+        }
+        if (thinkingEnabled)
+        {
+            return (true, trimmed);
+        }
+        return (false, trimmed);
+    }
+
+    /// <summary>Per-connection queue for <see cref="PromptEnhancerStreamWS"/>: ordered control events plus latest-wins coalesced stream snapshots per node.</summary>
+    sealed class StreamSubscriber : IDisposable
+    {
+        readonly object Sync = new();
+        readonly Queue<JObject> Events = new();
+        readonly Dictionary<string, JObject> PendingChunks = [];
+        readonly Queue<string> PendingChunkOrder = new();
+        readonly SemaphoreSlim Signal = new(0, 1);
+        bool Disposed;
+
+        public void Enqueue(JObject message, string coalesceKey = null, string dropPendingKey = null)
+        {
+            lock (Sync)
+            {
+                if (Disposed)
+                {
+                    return;
+                }
+                if (dropPendingKey is not null)
+                {
+                    PendingChunks.Remove(dropPendingKey);
+                }
+                if (coalesceKey is null)
+                {
+                    Events.Enqueue(message);
+                }
+                else
+                {
+                    if (!PendingChunks.ContainsKey(coalesceKey))
+                    {
+                        PendingChunkOrder.Enqueue(coalesceKey);
+                    }
+                    PendingChunks[coalesceKey] = message;
+                }
+                if (Signal.CurrentCount == 0)
+                {
+                    try
+                    {
+                        Signal.Release();
+                    }
+                    catch (SemaphoreFullException)
+                    {
+                    }
+                }
+            }
+        }
+
+        public bool TryDequeue(out JObject message)
+        {
+            lock (Sync)
+            {
+                if (Events.Count > 0)
+                {
+                    message = Events.Dequeue();
+                    return true;
+                }
+                while (PendingChunkOrder.Count > 0)
+                {
+                    string key = PendingChunkOrder.Dequeue();
+                    if (PendingChunks.Remove(key, out message))
+                    {
+                        return true;
+                    }
+                }
+                message = null;
+                return false;
+            }
+        }
+
+        public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken cancel) => Signal.WaitAsync(timeout, cancel);
+
+        public void Dispose()
+        {
+            lock (Sync)
+            {
+                if (Disposed)
+                {
+                    return;
+                }
+                Disposed = true;
+                Signal.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Active live-stream websocket subscribers by session ID, for streaming text generation during normal Generate runs.</summary>
+    static readonly ConcurrentDictionary<string, ConcurrentDictionary<StreamSubscriber, byte>> StreamSubscribers = new();
+
+    static void PublishStream(Session session, JObject message, string coalesceKey = null, string dropPendingKey = null)
+    {
+        if (session is null || !StreamSubscribers.TryGetValue(session.ID, out ConcurrentDictionary<StreamSubscriber, byte> subs) || subs.IsEmpty)
+        {
+            return;
+        }
+        foreach (StreamSubscriber sub in subs.Keys)
+        {
+            sub.Enqueue(message, coalesceKey, dropPendingKey);
+        }
+    }
+
+    /// <summary>Keeps a lightweight websocket open while image generations with Prompt Enhancer enabled are running, streaming live LLM output to the browser.</summary>
+    public static async Task<JObject> PromptEnhancerStreamWS(Session session, WebSocket socket)
+    {
+        StreamSubscriber sub = new();
+        ConcurrentDictionary<StreamSubscriber, byte> subs = StreamSubscribers.GetOrAdd(session.ID, _ => new());
+        subs[sub] = 0;
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Program.GlobalProgramCancel);
+        // Never pass a cancelled token to ReceiveAsync: ManagedWebSocket aborts the socket on cancel, which makes API.cs's CloseAsync throw.
+        Task watchClose = Task.Run(async () =>
+        {
+            byte[] buf = new byte[256];
+            try
+            {
+                while (socket.State == WebSocketState.Open)
+                {
+                    WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+            finally
+            {
+                cts.Cancel();
+            }
+        });
+        try
+        {
+            while (socket.State == WebSocketState.Open && !cts.IsCancellationRequested)
+            {
+                bool sent = false;
+                while (sub.TryDequeue(out JObject msg))
+                {
+                    if (socket.State != WebSocketState.Open)
+                    {
+                        break;
+                    }
+                    await socket.SendJson(msg, API.WebsocketTimeout);
+                    sent = true;
+                }
+                if (socket.State != WebSocketState.Open || cts.IsCancellationRequested)
+                {
+                    break;
+                }
+                bool signaled = await sub.WaitAsync(TimeSpan.FromSeconds(30), cts.Token);
+                if (!signaled && !sent && socket.State == WebSocketState.Open)
+                {
+                    await socket.SendJson(new JObject() { ["keep_alive"] = true }, API.WebsocketTimeout);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (WebSocketException)
+        {
+        }
+        finally
+        {
+            subs.TryRemove(sub, out _);
+            if (subs.IsEmpty)
+            {
+                StreamSubscribers.TryRemove(new KeyValuePair<string, ConcurrentDictionary<StreamSubscriber, byte>>(session.ID, subs));
+            }
+            cts.Cancel();
+            if (watchClose.IsCompleted)
+            {
+                await watchClose;
+            }
+            else if (socket.State == WebSocketState.CloseReceived)
+            {
+                await Task.WhenAny(watchClose, Task.Delay(500));
+            }
+            sub.Dispose();
+        }
+        return null;
+    }
+
+    /// <summary>Stores the texts our 'SwarmAddSaveMetadataWS' nodes send back under a readable name (eg '[PE] Enhanced Sub-Prompt A Thinking'), rather than Swarm's default 'custom_enhanced_subprompt_a_thinking'.
     /// Only the letters of a metadata name are kept when Swarm builds output paths, which the sub-prompt letters keep distinct.</summary>
     static bool StoreMetadata(T2IParamInput input, string key, string value)
     {
@@ -785,12 +1309,30 @@ public class PromptEnhancerExtension : Extension
         {
             return false;
         }
-        string name = match.Groups[2].Success ? $"Enhanced Sub-Prompt {match.Groups[2].Value.ToUpperInvariant()}" : EnhancedPromptMeta;
+        string label = match.Groups[2].Success ? $"Enhanced Sub-Prompt {match.Groups[2].Value.ToUpperInvariant()}" : "Enhanced Prompt";
+        string name = match.Groups[2].Success ? $"[PE] {label}" : EnhancedPromptMeta;
         string trimmed = value.Trim();
-        input.ExtraMeta[match.Groups[3].Success ? $"{name} Thinking" : name] = trimmed;
-        if (!match.Groups[3].Success && trimmed == "" && input.Get(Thinking, false))
+        bool isThinkingMeta = match.Groups[3].Success;
+        input.ExtraMeta[isThinkingMeta ? $"{name} Thinking" : name] = trimmed;
+        if (!isThinkingMeta && trimmed == "" && input.Get(Thinking, false))
         {
             Logs.Warning($"Prompt Enhancer: '{name}' came back empty — thinking likely exhausted [PE] Max Length ({input.Get(MaxLength, 4096)}). Raise [PE] Max Length or disable [PE] Thinking.");
+        }
+        if (!isThinkingMeta && TrackedGens.TryGetValue(input, out TrackedGenState state) && state.StartedMetaKeys.Contains(key) && state.FinishedMetaKeys.Add(key))
+        {
+            string nodeId = state.Nodes.FirstOrDefault(kv => kv.Value.MetaKey == key).Key ?? "";
+            string reqId = $"{input.UserRequestId}";
+            PublishStream(input.SourceSession, new JObject()
+            {
+                ["pe_stream"] = new JObject()
+                {
+                    ["event"] = "done",
+                    ["request_id"] = reqId,
+                    ["node_id"] = nodeId,
+                    ["label"] = label,
+                    ["text"] = trimmed
+                }
+            }, dropPendingKey: $"{reqId}:{nodeId}");
         }
         return true;
     }
@@ -810,39 +1352,108 @@ public class PromptEnhancerExtension : Extension
         input.ParamsQueried.Add(type.ID);
     }
 
-    /// <summary>The 'TextGenerate' node IDs being timed for each generation request, so rebuilding a workflow for the same request doesn't wrap its backend data handler twice.</summary>
-    static readonly ConditionalWeakTable<T2IParamInput, HashSet<string>> TimedNodes = new();
-
-    /// <summary>Times the 'TextGenerate' nodes from the raw websocket events Swarm forwards during the job: a node runs from its 'executing' event until the next one.
-    /// The total goes to the image metadata as 'Enhancement Time', set before the image is saved since text generation runs ahead of sampling.</summary>
-    static void TrackEnhancementTime(T2IParamInput input, HashSet<string> nodeIds)
+    /// <summary>Per-generation tracking state for timing and live streaming of 'TextGenerate' nodes.</summary>
+    sealed class TrackedGenState
     {
-        if (TimedNodes.TryGetValue(input, out HashSet<string> existing))
+        public Dictionary<string, (string MetaKey, string Label)> Nodes = [];
+        public HashSet<string> StartedMetaKeys = [];
+        public HashSet<string> FinishedMetaKeys = [];
+        public Dictionary<string, (bool IsThinking, string Text)> LastSent = [];
+        public string ActiveNodeId;
+        public long StartedTicks;
+        public long TotalTicks;
+    }
+
+    /// <summary>The 'TextGenerate' nodes tracked for each generation request, so rebuilding a workflow for the same request doesn't wrap its backend data handler twice.</summary>
+    static readonly ConditionalWeakTable<T2IParamInput, TrackedGenState> TrackedGens = new();
+
+    /// <summary>Times the 'TextGenerate' nodes and streams their live text output to any session listener via <see cref="PromptEnhancerStreamWS"/>.
+    /// The total time goes to image metadata as '[PE] Enhancement Time', set before the image is saved since text generation runs ahead of sampling.</summary>
+    static void TrackTextGeneration(T2IParamInput input, Dictionary<string, (string MetaKey, string Label)> nodes)
+    {
+        if (TrackedGens.TryGetValue(input, out TrackedGenState existing))
         {
-            existing.Clear();
-            existing.UnionWith(nodeIds);
+            existing.Nodes = nodes;
+            existing.StartedMetaKeys.Clear();
+            existing.FinishedMetaKeys.Clear();
+            existing.LastSent.Clear();
+            existing.ActiveNodeId = null;
             return;
         }
-        TimedNodes.Add(input, nodeIds);
+        TrackedGenState state = new() { Nodes = nodes };
+        TrackedGens.Add(input, state);
         Action<string, byte[]> prior = input.ReceiveRawBackendData;
-        bool running = false;
-        long started = 0, total = 0;
+        bool thinkingEnabled = input.Get(Thinking, false);
+        void finishPendingStreams(bool aborted)
+        {
+            string reqId = $"{input.UserRequestId}";
+            foreach ((string nodeId, (string metaKey, string label)) in state.Nodes)
+            {
+                if (state.StartedMetaKeys.Contains(metaKey) && state.FinishedMetaKeys.Add(metaKey))
+                {
+                    PublishStream(input.SourceSession, new JObject()
+                    {
+                        ["pe_stream"] = new JObject()
+                        {
+                            ["event"] = "done",
+                            ["request_id"] = reqId,
+                            ["node_id"] = nodeId,
+                            ["label"] = label,
+                            ["aborted"] = aborted
+                        }
+                    }, dropPendingKey: $"{reqId}:{nodeId}");
+                }
+            }
+        }
         input.ReceiveRawBackendData = (type, data) =>
         {
             prior?.Invoke(type, data);
+            if (type != "comfy_websocket")
+            {
+                return;
+            }
+            if (TryParseTextProgress(data, out string progressNodeId, out string rawText) && state.Nodes.TryGetValue(progressNodeId, out (string MetaKey, string Label) progressInfo))
+            {
+                (bool isThinking, string displayText) = SplitStreamThinking(rawText, thinkingEnabled);
+                if (!state.LastSent.TryGetValue(progressNodeId, out (bool IsThinking, string Text) prev) || prev.IsThinking != isThinking || prev.Text != displayText)
+                {
+                    state.LastSent[progressNodeId] = (isThinking, displayText);
+                    state.StartedMetaKeys.Add(progressInfo.MetaKey);
+                    string reqId = $"{input.UserRequestId}";
+                    PublishStream(input.SourceSession, new JObject()
+                    {
+                        ["pe_stream"] = new JObject()
+                        {
+                            ["event"] = "chunk",
+                            ["request_id"] = reqId,
+                            ["node_id"] = progressNodeId,
+                            ["label"] = progressInfo.Label,
+                            ["text"] = displayText,
+                            ["thinking"] = isThinking
+                        }
+                    }, coalesceKey: $"{reqId}:{progressNodeId}");
+                }
+                return;
+            }
             // Only the small JSON status frames, never the binary image ones.
-            if (type != "comfy_websocket" || data.Length < 16 || data.Length > 4096 || data[0] != '{')
+            if (data.Length < 16 || data.Length > 4096 || data[0] != '{')
             {
                 return;
             }
             string head = Encoding.ASCII.GetString(data, 0, Math.Min(48, data.Length));
-            if (head.Contains("execution_cached") && !running && total == 0)
+            if (head.Contains("execution_cached") && state.ActiveNodeId is null && state.TotalTicks == 0)
             {
                 JArray cached = Utilities.ParseToJson(Encoding.UTF8.GetString(data))["data"]?["nodes"] as JArray;
-                if (cached is not null && cached.Any(n => nodeIds.Contains($"{n}")))
+                if (cached is not null && cached.Any(n => state.Nodes.ContainsKey($"{n}")))
                 {
                     input.ExtraMeta[EnhancementTimeMeta] = "cached";
                 }
+                return;
+            }
+            if (head.Contains("execution_error"))
+            {
+                state.ActiveNodeId = null;
+                finishPendingStreams(aborted: true);
                 return;
             }
             if (!head.Contains("\"executing\""))
@@ -850,20 +1461,48 @@ public class PromptEnhancerExtension : Extension
                 return;
             }
             long now = Environment.TickCount64;
-            if (running)
+            if (state.ActiveNodeId is not null)
             {
-                total += now - started;
-                running = false;
-                double sec = total / 1000.0;
+                state.TotalTicks += now - state.StartedTicks;
+                state.ActiveNodeId = null;
+                double sec = state.TotalTicks / 1000.0;
                 input.ExtraMeta[EnhancementTimeMeta] = sec > 120
                     ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{sec / 60:0.00} min")
                     : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{sec:0.00} sec");
             }
             string node = $"{Utilities.ParseToJson(Encoding.UTF8.GetString(data))["data"]?["node"]}";
-            if (nodeIds.Contains(node))
+            if (node == "")
             {
-                running = true;
-                started = now;
+                finishPendingStreams(aborted: false);
+                if (state.StartedMetaKeys.Count > 0)
+                {
+                    PublishStream(input.SourceSession, new JObject()
+                    {
+                        ["pe_stream"] = new JObject()
+                        {
+                            ["event"] = "gen_done",
+                            ["request_id"] = $"{input.UserRequestId}"
+                        }
+                    });
+                }
+            }
+            else if (state.Nodes.TryGetValue(node, out (string MetaKey, string Label) nodeInfo))
+            {
+                state.ActiveNodeId = node;
+                state.StartedTicks = now;
+                state.StartedMetaKeys.Add(nodeInfo.MetaKey);
+                string reqId = $"{input.UserRequestId}";
+                PublishStream(input.SourceSession, new JObject()
+                {
+                    ["pe_stream"] = new JObject()
+                    {
+                        ["event"] = "start",
+                        ["request_id"] = reqId,
+                        ["node_id"] = node,
+                        ["label"] = nodeInfo.Label,
+                        ["thinking"] = thinkingEnabled
+                    }
+                });
             }
         };
     }
@@ -922,19 +1561,24 @@ public class PromptEnhancerExtension : Extension
         return null;
     }
 
-    /// <summary>Resolves the prompt upsampler, system prompt, and sampling values for this generation.
-    /// 'modelClip' is the diffusion model's text encoder at the first prompt to enhance, whose loader type an explicitly chosen upsampler reuses.</summary>
-    static Setup Prepare(WorkflowGenerator g, JArray modelClip)
+    /// <summary>Strips a known model file extension from a normalized relative path.</summary>
+    static string StripModelExtension(string name)
+    {
+        string ext = Path.GetExtension(name);
+        return ext.ToLowerFast() is ".safetensors" or ".gguf" or ".bin" or ".pt" or ".pth" or ".ckpt" ? name[..^ext.Length] : name;
+    }
+
+    /// <summary>Resolves the prompt upsampler, system prompt, and sampling values for this generation.</summary>
+    static Setup Prepare(WorkflowGenerator g)
     {
         string encoderChoice = g.UserInput.Get(PromptUpsampler, UseModelEncoder);
-        JArray clip = null;
+        JArray clip;
         if (encoderChoice != UseModelEncoder)
         {
             if (g.UserInput.SourceSession?.User is User user && !user.HasPermission(Permissions.ModelParams))
             {
                 throw new SwarmUserErrorException("Prompt Enhancer: you do not have permission to select a custom prompt upsampler model.");
             }
-            JObject baseLoader = FindClipLoader(g, modelClip ?? g.CurrentTextEnc.Path);
             string clipName = Program.T2IModelSets["Clip"].Models.TryGetValue(encoderChoice, out T2IModel encoderModel)
                 ? encoderModel.ToString(g.ModelFolderFormat)
                 : (string.IsNullOrEmpty(g.ModelFolderFormat) ? encoderChoice : encoderChoice.Replace("/", g.ModelFolderFormat));
@@ -942,10 +1586,30 @@ public class PromptEnhancerExtension : Extension
             string loader = g.CreateNode(loaderType, new JObject()
             {
                 ["clip_name"] = clipName,
-                // Load it the same way the diffusion model loads its own encoder, unless told otherwise.
-                ["type"] = g.UserInput.Get(EncoderType, null) ?? $"{baseLoader?["type"] ?? "stable_diffusion"}"
+                // ComfyUI auto-detects the LLM family from its weights; 'stable_diffusion' avoids model-specific conditioning overrides (eg Flux2 dropping vision, Ideogram4 dropping lm_head).
+                ["type"] = "stable_diffusion"
             });
             clip = [loader, 0];
+        }
+        else
+        {
+            clip = BaseTextEncoders.TryGetValue(g, out JArray baseClip) ? baseClip : g.CurrentTextEnc?.Path;
+            if (clip is null)
+            {
+                throw new SwarmUserErrorException("Prompt Enhancer: the base model has no text encoder. Pick an explicit LLM in '[PE] Prompt Upsampler'.");
+            }
+            if (FindClipLoader(g, clip) is JObject loader)
+            {
+                List<string> names = [.. loader.Properties()
+                    .Where(p => IsClipNameInput(p.Name))
+                    .Select(p => StripModelExtension($"{p.Value}".Replace('\\', '/')))
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct()];
+                if (names.Any())
+                {
+                    g.UserInput.ExtraMeta[DefaultUpsamplerModelMeta] = string.Join(", ", names);
+                }
+            }
         }
         string choice = g.UserInput.Get(SystemPrompt, "None");
         string system = choice == "None" ? null : SystemPromptsFor(g.UserInput.SourceSession?.User).GetValueOrDefault(choice)?.Trim();
@@ -1289,7 +1953,8 @@ public class PromptEnhancerExtension : Extension
     /// The whole global prompt is enhanced at once, sections and sub-prompts mean nothing to a music model.</summary>
     static void ApplyMusic(WorkflowGenerator g, MusicField[] fields, string global)
     {
-        List<string> ignored = IgnoredTexts.TryGetValue(g.UserInput, out List<string> ignoredTexts) ? ignoredTexts : [];
+        Dictionary<int, List<string>> ignoredBySection = IgnoredTexts.TryGetValue(g.UserInput, out Dictionary<int, List<string>> sectionMap) ? sectionMap : [];
+        List<string> ignored = CollectIgnoredForSections(ignoredBySection, [0]);
         string visible = SplitIgnored(global, ignored).Visible;
         HashSet<string> classes = [.. fields.SelectMany(f => f.Targets.Select(t => t.Node))];
         bool isTarget(JObject node) => classes.Contains($"{node["class_type"]}") && node["inputs"] is JObject inputs
@@ -1304,8 +1969,7 @@ public class PromptEnhancerExtension : Extension
         {
             throw new SwarmUserErrorException($"Prompt Enhancer: music models need ComfyUI's {MusicNodes.Select(n => $"'{n}'").JoinString(", ")} nodes, update ComfyUI.");
         }
-        JArray clip = encoder["inputs"]["clip"] as JArray;
-        JArray json = Enhance(g, Prepare(g, clip), visible, "enhanced_prompt", clip);
+        JArray json = Enhance(g, Prepare(g), visible, "enhanced_prompt");
         SaveMetadata(g, "enhanced_prompt", json);
         // The saved prompt becomes the lyrics the model got (see StoreMusicValue), so the user's own is kept apart, while it's still known for sure.
         g.UserInput.ExtraMeta[PreEnhancementPromptMeta] = g.UserInput.Get(T2IParamTypes.Prompt, "");
@@ -1327,7 +1991,7 @@ public class PromptEnhancerExtension : Extension
                 }
             }
         }
-        TrackEnhancementTime(g.UserInput, [$"{json[0]}"]);
+        TrackTextGeneration(g.UserInput, new() { [$"{json[0]}"] = ("enhanced_prompt", "Enhanced Prompt") });
     }
 
     /// <summary>Extracts one field from the upsampler's JSON text in the workflow: 'JsonExtractString', then for a checked value 'RegexMatch' picks it or the fallback ('PrimitiveString') through 'ComfySwitchNode'.
@@ -1411,20 +2075,9 @@ public class PromptEnhancerExtension : Extension
 
     /// <summary>Creates a 'TextGenerate' node for one prompt, plus the metadata node for its reasoning if thinking is on.
     /// The caller saves the text itself under 'metaKey', once it knows the full text that goes on to the encoder.</summary>
-    static JArray Enhance(WorkflowGenerator g, Setup setup, string userPrompt, string metaKey, JArray modelClip)
+    static JArray Enhance(WorkflowGenerator g, Setup setup, string userPrompt, string metaKey)
     {
-        JArray clip = setup.Clip;
-        if (clip is null)
-        {
-            clip = modelClip ?? g.CurrentTextEnc.Path;
-            // Checked per encoder actually used: a base and a refiner model can have different ones.
-            JObject loader = FindClipLoader(g, clip);
-            if (loader is null || !loader.Properties().Any(p => IsClipNameInput(p.Name) && IsGeneratorName($"{p.Value}")))
-            {
-                throw new SwarmUserErrorException("Prompt Enhancer: the selected model's text encoder is not an LLM and cannot generate text. Pick an explicit LLM in '[PE] Prompt Upsampler'.");
-            }
-        }
-        clip = PatchEncoder(g, setup, clip);
+        JArray clip = PatchEncoder(g, setup, setup.Clip);
         JObject inputs = (JObject)setup.Inputs.DeepClone();
         inputs["clip"] = clip.DeepClone();
         inputs["prompt"] = setup.DurationNote is null ? userPrompt : $"{userPrompt}\n\n{setup.DurationNote}";

@@ -328,19 +328,22 @@ class PromptEnhancerLoras {
 
 promptEnhancerLoras = new PromptEnhancerLoras();
 
-/** Prompt Enhancer: button at the top-left of the prompt box, that enhances the prompt in place without generating an image.
+/** Prompt Enhancer: button at the top-left of the prompt box, that enhances the prompt into the floating output panel without generating an image.
  * (Magic Prompt's buttons sit centered on the same edge, and the token count on the right.) */
 class PromptEnhancerButton {
     constructor() {
         this.label = '✨ PE Enhance';
         this.box = getRequiredElementById('alt_prompt_textbox');
+        this.baseBusyText = '✨ Enhancing...';
+        this.standaloneLabel = 'Enhanced Prompt';
+        this.timerStart = 0;
         this.button = document.createElement('button');
         this.button.type = 'button';
         this.button.className = 'basic-button pe-enhance-button';
         this.button.innerText = this.label;
         this.button.title = 'Enhance the prompt.';
         this.button.addEventListener('click', () => this.enhance());
-        // Prompts replaced by the button, as {before, after}, most recent last.
+        // Prompts replaced by 'Use', as {before, after, savedParams}, most recent last.
         this.history = [];
         this.undoButton = document.createElement('button');
         this.undoButton.type = 'button';
@@ -348,9 +351,29 @@ class PromptEnhancerButton {
         this.undoButton.innerText = '↶';
         this.undoButton.title = 'Undo enhancement (Ctrl+Z).';
         this.undoButton.addEventListener('click', () => this.undo());
+        this.drawerButton = document.createElement('button');
+        this.drawerButton.type = 'button';
+        this.drawerButton.className = 'basic-button pe-drawer-toggle-button';
+        this.drawerButton.innerText = '💬';
+        this.drawerButton.title = 'Show enhanced prompt.';
+        this.drawerButton.style.display = 'none';
+        this.drawerButton.addEventListener('click', () => promptEnhancerLiveStream.toggleVisible());
+        this.doubleEnhanceWarn = document.createElement('button');
+        this.doubleEnhanceWarn.type = 'button';
+        this.doubleEnhanceWarn.className = 'basic-button pe-double-enhance-warn';
+        this.doubleEnhanceWarn.innerText = '⚠';
+        this.doubleEnhanceWarn.style.display = 'none';
+        this.doubleEnhanceWarn.addEventListener('click', () => {
+            let toggle = document.getElementById('input_group_content_promptenhancer_toggle');
+            if (toggle && toggle.checked) {
+                toggle.click();
+            }
+        });
         this.bar = createDiv(null, 'pe-enhance-bar');
         this.bar.appendChild(this.undoButton);
         this.bar.appendChild(this.button);
+        this.bar.appendChild(this.drawerButton);
+        this.bar.appendChild(this.doubleEnhanceWarn);
         this.region = getRequiredElementById('alt_prompt_region');
         this.imageArea = getRequiredElementById('alt_prompt_image_area');
         this.region.appendChild(this.bar);
@@ -393,9 +416,24 @@ class PromptEnhancerButton {
         return -1;
     }
 
-    /** Enables the undo button only while the prompt is still the result of an enhancement. */
+    /** Enables the undo button only while the prompt is still the result of an enhancement, and refreshes the double-enhancement warning badge. */
     updateUndo() {
         this.undoButton.disabled = this.undoIndex() < 0;
+        this.updateDoubleEnhanceWarn();
+    }
+
+    /** Shows a non-blocking warning badge when the current prompt was already applied from the floating panel while the Prompt Enhancer group is still enabled for Generate. */
+    updateDoubleEnhanceWarn() {
+        let toggle = document.getElementById('input_group_content_promptenhancer_toggle');
+        let groupOn = Boolean(toggle && toggle.checked);
+        let alreadyEnhanced = this.undoIndex() >= 0;
+        if (alreadyEnhanced && groupOn) {
+            this.doubleEnhanceWarn.style.display = '';
+            this.doubleEnhanceWarn.title = 'Prompt was already enhanced via PE, and the Prompt Enhancer group is still enabled (Generate will enhance it again). Click to disable the Prompt Enhancer group.';
+        }
+        else {
+            this.doubleEnhanceWarn.style.display = 'none';
+        }
     }
 
     /** Puts back the prompt (and any music parameters changed alongside it) as they were before the enhancement that produced the current one. */
@@ -427,13 +465,36 @@ class PromptEnhancerButton {
         triggerChangeFor(this.box);
     }
 
-    /** Sends the current generate tab parameters to be enhanced, and replaces the prompt with the result. */
+    /** Shows or hides the small drawer toggle button next to 'PE Enhance' and reflects whether the drawer is open. */
+    updateDrawerButton(hasContent, isOpen) {
+        this.drawerButton.style.display = hasContent ? '' : 'none';
+        this.drawerButton.classList.toggle('pe-drawer-toggle-active', hasContent && isOpen);
+        this.drawerButton.title = isOpen ? 'Hide enhanced prompt.' : 'Show enhanced prompt.';
+    }
+
+    /** Replaces the prompt (and any music parameters) with text from the floating panel, keeping undo support. */
+    applyExternalPrompt(text, params = null) {
+        if (!text) {
+            return;
+        }
+        let before = this.box.value;
+        let savedParams = params ? this.setParams(params) : null;
+        if (before != text || savedParams) {
+            this.history.push({ before: before, after: text, savedParams: savedParams });
+        }
+        this.writePrompt(text);
+    }
+
+    /** Sends the current generate tab parameters to be enhanced, streaming into the floating output panel. */
     enhance() {
         if (!this.box.value.trim() || this.button.disabled) {
             return;
         }
-        this.setBusy(true);
+        this.baseBusyText = '✨ Enhancing...';
+        this.standaloneLabel = 'Enhanced Prompt';
+        this.setBusy(true, this.baseBusyText);
         makeWSRequest('PromptEnhancerEnhancePromptWS', this.genInput(), data => this.takeResult(data), 0, e => {
+            promptEnhancerLiveStream.abortStandalone();
             this.setBusy(false);
             showError(e);
         });
@@ -454,12 +515,14 @@ class PromptEnhancerButton {
         });
     }
 
-    /** Describes the given image with the prompt upsampler, and replaces the prompt with the result. */
+    /** Describes the given image with the prompt upsampler, streaming into the floating output panel. */
     async caption(src) {
         if (this.button.disabled) {
             return;
         }
-        this.setBusy(true, '✨ Captioning...');
+        this.baseBusyText = '✨ Captioning...';
+        this.standaloneLabel = 'Caption';
+        this.setBusy(true, this.baseBusyText);
         let data;
         try {
             data = src.startsWith('data:') ? src : await this.fetchDataUrl(src);
@@ -470,23 +533,32 @@ class PromptEnhancerButton {
             return;
         }
         makeWSRequest('PromptEnhancerCaptionImageWS', this.genInput({ pe_caption_image: data }), result => this.takeResult(result), 0, e => {
+            promptEnhancerLiveStream.abortStandalone();
             this.setBusy(false);
             showError(e);
         });
     }
 
-    /** Handles a server message: the workflow starting (starts the timer), or the result, which goes in the prompt box unless it was interrupted, with any prompt parser warnings shown. */
+    /** Handles a server message: workflow start (timer + open panel), live stream chunks, or final result (stays in the floating panel until Use / Copy / Close). */
     takeResult(data) {
         if (data.status == 'running') {
             this.startTimer();
+            let thinking = Boolean(document.getElementById('input_pethinking')?.checked);
+            promptEnhancerLiveStream.startStandalone(this.standaloneLabel, thinking);
+            return;
+        }
+        if (data.stream) {
+            this.busyText = data.stream.thinking ? '💭 Thinking...' : this.baseBusyText;
+            this.updateTimerText();
+            promptEnhancerLiveStream.streamStandalone(data.stream.label || this.standaloneLabel, data.stream);
             return;
         }
         this.setBusy(false);
-        if (!data.interrupted) {
-            let before = this.box.value;
-            let savedParams = data.params ? this.setParams(data.params) : null;
-            this.history.push({ before: before, after: data.prompt, savedParams: savedParams });
-            this.writePrompt(data.prompt);
+        if (data.interrupted) {
+            promptEnhancerLiveStream.finishStandalone(null, null, true);
+        }
+        else {
+            promptEnhancerLiveStream.finishStandalone(data.prompt, data.params || null, false);
         }
         if (data.parser_warnings) {
             let rect = this.button.getBoundingClientRect();
@@ -560,7 +632,7 @@ class PromptEnhancerButton {
     }
 
     /** The generate tab's input, plus the Prompt Enhancer parameters even while their group is toggled off: the buttons are an explicit request, so they use the settings as shown.
-     * (getGenInput skips every parameter of a disabled group.) A parameter's own toggle, eg '[PE] Encoder Type', is still respected. */
+     * (getGenInput skips every parameter of a disabled group.) A parameter's own toggle, eg '[PE] Max Length', is still respected. */
     genInput(overrides = {}) {
         let input = getGenInput(overrides);
         for (let param of gen_param_types) {
@@ -582,22 +654,494 @@ class PromptEnhancerButton {
     /** Locks the button while a request is running. */
     setBusy(busy, text = '✨ Enhancing...') {
         clearInterval(this.timer);
+        this.timer = null;
+        this.timerStart = 0;
         this.busyText = text;
         this.button.disabled = busy;
         this.button.innerText = busy ? text : this.label;
     }
 
+    /** Updates the button label with the current busy text and elapsed seconds, if the timer is active. */
+    updateTimerText() {
+        if (!this.button.disabled) {
+            return;
+        }
+        if (this.timerStart > 0) {
+            this.button.innerText = `${this.busyText} ${Math.floor((Date.now() - this.timerStart) / 1000)}s`;
+        }
+        else {
+            this.button.innerText = this.busyText;
+        }
+    }
+
     /** Counts the seconds since the workflow started running, ie not the time spent waiting for a backend. */
     startTimer() {
         clearInterval(this.timer);
-        let start = Date.now();
-        this.timer = setInterval(() => {
-            this.button.innerText = `${this.busyText} ${Math.floor((Date.now() - start) / 1000)}s`;
-        }, 1000);
+        this.timerStart = Date.now();
+        this.updateTimerText();
+        this.timer = setInterval(() => this.updateTimerText(), 1000);
     }
 }
 
 promptEnhancerButton = new PromptEnhancerButton();
+
+/** Prompt Enhancer: live-stream floating panel anchored above the prompt box, shared by 'PE Enhance', 'PE Caption' and normal 'Generate' runs.
+ * Keeps the user's original prompt untouched until they click 'Use'. Closes into a small toggle button next to 'PE Enhance' on 'Use'/'Copy'/'✕' (and automatically when a 'Generate' image finishes). */
+class PromptEnhancerLiveStream {
+    constructor() {
+        this.socket = null;
+        this.idleCloseTimer = null;
+        this.mode = null;
+        this.activeKey = null;
+        this.activeRequestId = null;
+        this.activeLabel = 'Enhanced Prompt';
+        this.isThinking = false;
+        this.running = false;
+        this.currentText = '';
+        this.pendingParams = null;
+        this.hasContent = false;
+        this.visible = false;
+        this.timer = null;
+        this.startedAt = 0;
+        this.copyHideTimer = null;
+        this.buildDrawer();
+        postParamBuildSteps.push(() => this.bindToggle());
+        if (typeof mainGenHandler != 'undefined' && mainGenHandler.doGenerate) {
+            let origDoGenerate = mainGenHandler.doGenerate.bind(mainGenHandler);
+            mainGenHandler.doGenerate = (...args) => {
+                if (!args[0]?._preview) {
+                    this.onGenerateStart();
+                }
+                return origDoGenerate(...args);
+            };
+        }
+        let interruptButton = document.getElementById('alt_interrupt_button');
+        if (interruptButton) {
+            interruptButton.addEventListener('click', () => this.markInterrupted());
+        }
+        window.addEventListener('beforeunload', () => this.disconnect());
+    }
+
+    /** Creates the floating drawer inside '#alt_prompt_region' (positioned above it so Swarm's layout height never shifts). */
+    buildDrawer() {
+        let region = getRequiredElementById('alt_prompt_region');
+        let drawer = createDiv('pe_stream_drawer', 'pe-stream-drawer');
+        drawer.style.display = 'none';
+        let header = createDiv(null, 'pe-stream-header');
+        this.statusElem = document.createElement('span');
+        this.statusElem.className = 'pe-stream-status';
+        let actions = createDiv(null, 'pe-stream-actions');
+        this.useButton = document.createElement('button');
+        this.useButton.type = 'button';
+        this.useButton.className = 'basic-button pe-stream-btn';
+        this.useButton.innerText = 'Use';
+        this.useButton.title = 'Replace the prompt box with this enhanced prompt (Undo restores the original) and close.';
+        this.useButton.disabled = true;
+        this.useButton.addEventListener('click', () => {
+            promptEnhancerButton.applyExternalPrompt(this.currentText, this.pendingParams);
+            this.hide();
+        });
+        this.copyButton = document.createElement('button');
+        this.copyButton.type = 'button';
+        this.copyButton.className = 'basic-button pe-stream-btn';
+        this.copyButton.innerText = 'Copy';
+        this.copyButton.title = 'Copy streamed text to clipboard and close.';
+        this.copyButton.disabled = true;
+        this.copyButton.addEventListener('click', () => this.copyText());
+        let closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'basic-button pe-stream-btn';
+        closeButton.innerText = '✕';
+        closeButton.title = 'Hide live stream panel.';
+        closeButton.addEventListener('click', () => this.hide());
+        actions.appendChild(this.useButton);
+        actions.appendChild(this.copyButton);
+        actions.appendChild(closeButton);
+        header.appendChild(this.statusElem);
+        header.appendChild(actions);
+        this.bodyElem = createDiv(null, 'pe-stream-body');
+        drawer.appendChild(header);
+        drawer.appendChild(this.bodyElem);
+        region.appendChild(drawer);
+        this.drawer = drawer;
+    }
+
+    /** Opens the drawer for a standalone 'PE Enhance' or 'PE Caption' run. */
+    startStandalone(label, thinking) {
+        this.mode = 'standalone';
+        this.activeKey = 'standalone';
+        this.activeRequestId = null;
+        this.activeLabel = label || 'Enhanced Prompt';
+        this.isThinking = Boolean(thinking);
+        this.running = true;
+        this.currentText = '';
+        this.pendingParams = null;
+        this.hasContent = true;
+        this.bodyElem.textContent = '';
+        this.bodyElem.classList.toggle('pe-stream-thinking', this.isThinking);
+        this.useButton.disabled = true;
+        this.copyButton.disabled = true;
+        this.show();
+        this.startTimer();
+    }
+
+    /** Applies a live thinking or response chunk during a standalone 'PE Enhance' or 'PE Caption' run. */
+    streamStandalone(label, stream) {
+        if (this.mode != 'standalone' || !this.running) {
+            this.startStandalone(label, stream.thinking);
+        }
+        else if (label) {
+            this.activeLabel = label;
+        }
+        this.applyChunk(Boolean(stream.thinking), stream.text ?? '');
+    }
+
+    /** Completes a standalone 'PE Enhance' or 'PE Caption' run. Keeps the panel open until the user clicks Use, Copy, or Close. */
+    finishStandalone(text, params, interrupted) {
+        this.stopTimer();
+        this.running = false;
+        this.isThinking = false;
+        this.bodyElem.classList.remove('pe-stream-thinking');
+        if (interrupted) {
+            let hasText = this.currentText.trim() != '';
+            this.useButton.disabled = !hasText;
+            this.copyButton.disabled = !hasText;
+            if (!hasText) {
+                this.hasContent = false;
+                this.hide();
+                return;
+            }
+            let elapsed = this.startedAt > 0 ? ` (${Math.floor((Date.now() - this.startedAt) / 1000)}s)` : '';
+            this.startedAt = 0;
+            this.statusElem.textContent = `✨ ${this.activeLabel} — interrupted${elapsed}`;
+            return;
+        }
+        this.mode = 'standalone';
+        this.activeKey = 'standalone';
+        this.activeRequestId = null;
+        this.activeLabel = promptEnhancerButton.standaloneLabel || 'Enhanced Prompt';
+        this.hasContent = true;
+        this.currentText = text ?? '';
+        this.pendingParams = params || null;
+        this.bodyElem.textContent = this.currentText;
+        this.bodyElem.scrollTop = this.bodyElem.scrollHeight;
+        let hasText = this.currentText.trim() != '';
+        this.useButton.disabled = !hasText;
+        this.copyButton.disabled = !hasText;
+        let elapsed = this.startedAt > 0 ? ` (${Math.floor((Date.now() - this.startedAt) / 1000)}s)` : '';
+        this.startedAt = 0;
+        this.statusElem.textContent = `✨ ${this.activeLabel}${elapsed}`;
+        this.show();
+    }
+
+    /** Cleans up an in-flight standalone stream when the request errors out. */
+    abortStandalone() {
+        if (this.mode != 'standalone' || !this.running) {
+            return;
+        }
+        this.finishStandalone(null, null, true);
+    }
+
+    /** Updates the drawer body and controls for a streamed thinking or response snapshot. */
+    applyChunk(isThinking, text) {
+        this.isThinking = isThinking;
+        this.bodyElem.classList.toggle('pe-stream-thinking', isThinking);
+        let stickToBottom = this.bodyElem.scrollHeight - this.bodyElem.scrollTop - this.bodyElem.clientHeight < 24;
+        this.currentText = text;
+        this.bodyElem.textContent = text;
+        if (stickToBottom) {
+            this.bodyElem.scrollTop = this.bodyElem.scrollHeight;
+        }
+        let hasResponse = !isThinking && text.trim() != '';
+        this.useButton.disabled = !hasResponse;
+        this.copyButton.disabled = text.trim() == '';
+        this.updateStatus();
+    }
+
+    /** True if Prompt Enhancer is enabled via its parameter group toggle or referenced by any active preset. */
+    shouldListen() {
+        if (!currentBackendFeatureSet.includes('text_generate')) {
+            return false;
+        }
+        let toggle = document.getElementById('input_group_content_promptenhancer_toggle');
+        if (toggle && toggle.checked) {
+            return true;
+        }
+        if (typeof currentPresets != 'undefined' && Array.isArray(currentPresets)) {
+            for (let preset of currentPresets) {
+                if (!preset?.param_map) {
+                    continue;
+                }
+                for (let key of Object.keys(preset.param_map)) {
+                    if (key == 'pepromptupsampler' || key == 'pesystemprompt') {
+                        return true;
+                    }
+                }
+            }
+        }
+        let promptBox = document.getElementById('alt_prompt_textbox');
+        if (promptBox && promptBox.value.toLowerCase().includes('<preset:')) {
+            return true;
+        }
+        return false;
+    }
+
+    /** Binds the Prompt Enhancer group toggle whenever parameters are rebuilt, disconnecting immediately if turned off and updating the warning badge. */
+    bindToggle() {
+        let toggle = document.getElementById('input_group_content_promptenhancer_toggle');
+        if (toggle && !toggle.dataset.peStreamBound) {
+            toggle.dataset.peStreamBound = 'true';
+            toggle.addEventListener('change', () => {
+                if (!this.shouldListen()) {
+                    this.disconnect();
+                }
+                promptEnhancerButton.updateDoubleEnhanceWarn();
+            });
+        }
+        promptEnhancerButton.updateDoubleEnhanceWarn();
+    }
+
+    /** Opens the stream websocket on demand when a generation starts, and schedules an idle disconnect so no socket lingers after generation ends. */
+    onGenerateStart() {
+        if (!this.shouldListen()) {
+            return;
+        }
+        clearTimeout(this.idleCloseTimer);
+        this.idleCloseTimer = null;
+        this.connect();
+        this.scheduleIdleClose(15000);
+    }
+
+    /** Closes the stream websocket once idle (no active stream and no waiting generations), avoiding lingering idle sockets across server shutdowns. */
+    scheduleIdleClose(delayMs) {
+        clearTimeout(this.idleCloseTimer);
+        this.idleCloseTimer = setTimeout(() => {
+            this.idleCloseTimer = null;
+            let waiting = typeof num_waiting_gens != 'undefined' ? num_waiting_gens : 0;
+            if (this.running || waiting > 0) {
+                this.scheduleIdleClose(5000);
+                return;
+            }
+            this.disconnect();
+        }, delayMs);
+    }
+
+    /** Opens the session-scoped live-stream websocket if not already open or connecting. */
+    connect() {
+        if (session_id == null) {
+            return;
+        }
+        if (this.socket && (this.socket.readyState == WebSocket.OPEN || this.socket.readyState == WebSocket.CONNECTING)) {
+            return;
+        }
+        let ws = makeWSRequest('PromptEnhancerStreamWS', {}, data => {
+            if (data.pe_stream) {
+                this.handleEvent(data.pe_stream);
+            }
+        }, 0, () => {
+            // Silent error handler: stream socket is best-effort and reopened on next Generate.
+        });
+        if (!ws) {
+            return;
+        }
+        this.socket = ws;
+        ws.addEventListener('close', () => {
+            if (this.socket == ws) {
+                this.socket = null;
+            }
+        });
+    }
+
+    /** Closes the live-stream websocket cleanly and cancels any pending idle close timer. */
+    disconnect() {
+        clearTimeout(this.idleCloseTimer);
+        this.idleCloseTimer = null;
+        if (this.socket) {
+            let ws = this.socket;
+            this.socket = null;
+            try {
+                if (ws.readyState == WebSocket.OPEN || ws.readyState == WebSocket.CONNECTING) {
+                    ws.close();
+                }
+            }
+            catch (e) {
+            }
+        }
+    }
+
+    /** Handles a 'start', 'chunk', 'done', or 'gen_done' message from PromptEnhancerStreamWS. */
+    handleEvent(msg) {
+        if (msg.event == 'gen_done') {
+            if (this.mode == 'generate' && this.activeRequestId == msg.request_id && !this.running) {
+                this.hide();
+            }
+            this.scheduleIdleClose(5000);
+            return;
+        }
+        let key = `${msg.request_id}:${msg.node_id}`;
+        if (msg.event == 'start') {
+            clearTimeout(this.idleCloseTimer);
+            this.idleCloseTimer = null;
+            this.mode = 'generate';
+            this.activeKey = key;
+            this.activeRequestId = msg.request_id;
+            this.activeLabel = msg.label || 'Enhanced Prompt';
+            this.isThinking = Boolean(msg.thinking);
+            this.running = true;
+            this.currentText = '';
+            this.pendingParams = null;
+            this.hasContent = true;
+            this.bodyElem.textContent = '';
+            this.bodyElem.classList.toggle('pe-stream-thinking', this.isThinking);
+            this.useButton.disabled = true;
+            this.copyButton.disabled = true;
+            this.show();
+            this.startTimer();
+            return;
+        }
+        if (msg.event == 'chunk') {
+            if (this.activeKey != key) {
+                clearTimeout(this.idleCloseTimer);
+                this.idleCloseTimer = null;
+                this.mode = 'generate';
+                this.activeKey = key;
+                this.activeRequestId = msg.request_id;
+                this.activeLabel = msg.label || 'Enhanced Prompt';
+                this.running = true;
+                this.pendingParams = null;
+                this.hasContent = true;
+                this.show();
+                this.startTimer();
+            }
+            this.applyChunk(Boolean(msg.thinking), msg.text ?? '');
+            return;
+        }
+        if (msg.event == 'done') {
+            if (this.activeKey != key) {
+                return;
+            }
+            this.stopTimer();
+            this.running = false;
+            this.isThinking = false;
+            this.bodyElem.classList.remove('pe-stream-thinking');
+            if (typeof msg.text == 'string') {
+                this.currentText = msg.text;
+                this.bodyElem.textContent = msg.text;
+            }
+            let hasText = this.currentText.trim() != '';
+            this.useButton.disabled = !hasText;
+            this.copyButton.disabled = !hasText;
+            let elapsed = this.startedAt > 0 ? ` (${Math.floor((Date.now() - this.startedAt) / 1000)}s)` : '';
+            this.startedAt = 0;
+            this.statusElem.textContent = msg.aborted ? `✨ ${this.activeLabel} — stopped${elapsed}` : `✨ ${this.activeLabel}${elapsed}`;
+            if (msg.aborted) {
+                this.scheduleIdleClose(5000);
+            }
+        }
+    }
+
+    /** Marks any in-flight stream as interrupted when the user clicks Interrupt. */
+    markInterrupted() {
+        this.scheduleIdleClose(5000);
+        if (!this.running || this.mode != 'generate') {
+            return;
+        }
+        this.stopTimer();
+        this.running = false;
+        this.isThinking = false;
+        this.bodyElem.classList.remove('pe-stream-thinking');
+        let hasText = this.currentText.trim() != '';
+        this.useButton.disabled = !hasText;
+        this.copyButton.disabled = !hasText;
+        let elapsed = this.startedAt > 0 ? ` (${Math.floor((Date.now() - this.startedAt) / 1000)}s)` : '';
+        this.startedAt = 0;
+        this.statusElem.textContent = `✨ ${this.activeLabel} — interrupted${elapsed}`;
+    }
+
+    /** Starts the live elapsed timer in the drawer header. */
+    startTimer() {
+        this.stopTimer();
+        this.startedAt = Date.now();
+        this.updateStatus();
+        this.timer = setInterval(() => this.updateStatus(), 1000);
+    }
+
+    /** Stops the live elapsed timer. */
+    stopTimer() {
+        clearInterval(this.timer);
+        this.timer = null;
+    }
+
+    /** Refreshes the drawer header while streaming is in progress. */
+    updateStatus() {
+        if (!this.running) {
+            return;
+        }
+        let sec = Math.floor((Date.now() - this.startedAt) / 1000);
+        let prefix = this.isThinking ? '💭 Thinking' : (this.activeLabel == 'Caption' ? '✨ Captioning' : '✨ Enhancing');
+        let suffix = this.activeLabel != 'Enhanced Prompt' && this.activeLabel != 'Caption' ? ` (${this.activeLabel})` : '';
+        this.statusElem.textContent = `${prefix}${suffix}... ${sec}s`;
+    }
+
+    /** Shows the drawer and updates the toggle button next to 'PE Enhance'. */
+    show() {
+        clearTimeout(this.copyHideTimer);
+        this.copyHideTimer = null;
+        this.copyButton.innerText = 'Copy';
+        this.visible = true;
+        this.drawer.style.display = '';
+        promptEnhancerButton.updateDrawerButton(this.hasContent, true);
+    }
+
+    /** Hides the drawer into the small toggle button next to 'PE Enhance'. */
+    hide() {
+        clearTimeout(this.copyHideTimer);
+        this.copyHideTimer = null;
+        this.copyButton.innerText = 'Copy';
+        this.visible = false;
+        this.drawer.style.display = 'none';
+        promptEnhancerButton.updateDrawerButton(this.hasContent, false);
+    }
+
+    /** Toggles the floating drawer open or closed from the small button next to 'PE Enhance'. */
+    toggleVisible() {
+        if (!this.hasContent) {
+            return;
+        }
+        if (this.visible) {
+            this.hide();
+        }
+        else {
+            this.show();
+        }
+    }
+
+    /** Copies the currently displayed text to the clipboard, briefly flashes 'Copied', then closes into the toggle button. */
+    copyText() {
+        if (!this.currentText) {
+            return;
+        }
+        let done = () => {
+            clearTimeout(this.copyHideTimer);
+            this.copyButton.innerText = 'Copied';
+            this.copyHideTimer = setTimeout(() => this.hide(), 250);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(this.currentText).then(done).catch(() => {});
+        }
+        else {
+            let tmp = document.createElement('textarea');
+            tmp.value = this.currentText;
+            document.body.appendChild(tmp);
+            tmp.select();
+            document.execCommand('copy');
+            tmp.remove();
+            done();
+        }
+    }
+}
+
+promptEnhancerLiveStream = new PromptEnhancerLiveStream();
 
 // Shown in the Prompt Enhancer group while the backend lacks the node '[PE] Decensor' needs.
 addInstallButton('promptenhancer', 'text_decensor', 'text_decensor', 'Install Text Decensor');

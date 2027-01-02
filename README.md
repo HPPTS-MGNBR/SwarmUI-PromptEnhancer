@@ -57,18 +57,27 @@ Without Prompt Enhancer, it is just plain text.
 Enable the **Prompt Enhancer** group in the parameters column, set your params, then generate.
 
 The prompt enhancement happens inside the generation workflow: the generated text is plugged into the prompt encoder
-node,
-and is saved to the image metadata as `Enhanced Prompt` alongside your original `prompt`.
-The time spent generating text goes to `Enhancement Time` (all text generations summed, or `cached` when ComfyUI reused
+node, streamed live in a floating panel above the prompt box (without modifying your original prompt),
+and saved to the image metadata as `[PE] Enhanced Prompt` alongside your original `prompt` (and `[PE] Default Upsampler Model`
+when `[PE] Prompt Upsampler` is set to `default`).
+When the image finishes generating (or when you click `Use`, `Copy`, or `✕`), the panel closes into a small `💬`
+button next to `✨ PE Enhance` so you can reopen it anytime.
+The time spent generating text goes to `[PE] Enhancement Time` (all text generations summed, or `cached` when ComfyUI reused
 a previous result).
 
 ### Pre-Generation
 
-The `✨ PE Enhance` button at the top-left of the prompt box rewrites the prompt in place, without
-generating an image. Only the global text before the first section (`<base>`, `<segment:...>`, ...) is rewritten,
-sections are kept as-is. In that text, prompt functions (`<wildcard:>`, `<random:>`, `<var:>`, ...) are resolved first;
-`<setvar>`/`<setmacro>` are kept silenced so later sections still get their values, and tags acting on the generation
-itself (`<lora:>`, `<preset:>`, `<embed:>`, ...) are kept after the enhanced text.
+The `✨ PE Enhance` button at the top-left of the prompt box streams the enhanced prompt into the same floating panel
+above the prompt box (showing thinking text while reasoning, then clearing it as the final prompt streams in), without
+generating an image or overwriting your original prompt until you click `Use` (which also supports `↶` / `Ctrl+Z`).
+The panel stays open until you click `Use`, `Copy`, or `✕`, and can be reopened anytime from the small `💬` button
+next to `✨ PE Enhance`.
+When `Process Sub-Prompts` is off, only the global text before the first section (`<base>`, `<segment:...>`, ...) is
+rewritten and sections are kept as-is; when `Process Sub-Prompts` is on, each enhanceable section is rewritten
+independently in the same workflow and reassembled with its section tags. In each rewritten section, prompt functions
+(`<wildcard:>`, `<random:>`, `<var:>`, ...) are resolved first; `<setvar>`/`<setmacro>` are kept silenced so later
+sections still get their values, and tags acting on the generation itself (`<lora:>`, `<preset:>`, `<embed:>`, ...) are
+kept around the enhanced text.
 Images are sent too when `Use Images` is on.
 
 ### Captioning
@@ -162,9 +171,9 @@ Each model only uses the keys it has an input for:
 
 When `Text2Audio Duration` is set, `Audio duration: N seconds.` is added after the prompt and that duration is kept, the LLM's is ignored.
 
-During generation the JSON is saved as `Enhanced Prompt`, and every value the model got is saved as its own parameter, so `Reuse Parameters` restores them; 
-The user input is kept as `Pre-Enhancement Prompt`. 
-With `✨ PE Enhance`, the lyrics replace the prompt and the other values are set in the **Text To Audio** group (which gets turned on), the caption going to `Text2Audio Style`.
+During generation the JSON is saved as `[PE] Enhanced Prompt`, and every value the model got is saved as its own parameter, so `Reuse Parameters` restores them; 
+The user input is kept as `[PE] Pre-Enhancement Prompt`. 
+With `✨ PE Enhance`, clicking `Use` sets the lyrics as the prompt and applies the other values in the **Text To Audio** group (which gets turned on), the caption going to `Text2Audio Style`.
 
 
 | Release date | Model | Lab | system prompt | recommended upsampler model | Notes |

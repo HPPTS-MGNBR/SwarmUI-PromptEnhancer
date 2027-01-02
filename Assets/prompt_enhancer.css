@@ -1,7 +1,3 @@
-/* Right-align the encoder type dropdown, which shares its line with the toggle. */
-.auto-dropdown-box select[data-param_id="peencodertype"] {
-    margin-left: auto;
-}
 /* The system prompt dropdown starts at the left edge like the other dropdowns, and fills the line up to the Edit button. */
 .auto-dropdown-box select[data-param_id="pesystemprompt"] {
     flex: 1 1 0;
@@ -135,4 +131,85 @@
     font-weight: bold;
     font-size: 0.7em;
     line-height: 1;
+}
+.pe-drawer-toggle-button {
+    padding: 0.2rem 0.45rem;
+    border-radius: 0.7rem;
+    font-size: 0.7em;
+    line-height: 1;
+}
+.pe-drawer-toggle-button.pe-drawer-toggle-active {
+    border-color: color-mix(in srgb, var(--emphasis) 75%, var(--light-border));
+}
+.pe-double-enhance-warn {
+    padding: 0.2rem 0.45rem;
+    border-radius: 0.7rem;
+    font-weight: bold;
+    font-size: 0.7em;
+    line-height: 1;
+    color: #f5b942;
+    border-color: color-mix(in srgb, #f5b942 65%, var(--light-border));
+}
+
+/* Live-stream drawer anchored just above the prompt region for PE Enhance, PE Caption and Generate runs. */
+.pe-stream-drawer {
+    position: absolute;
+    left: 0.5rem;
+    right: 0.5rem;
+    bottom: calc(100% + 0.7rem);
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    background: color-mix(in srgb, var(--background) 96%, var(--text));
+    border: 1px solid var(--light-border);
+    border-radius: 0.45rem;
+    box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.35);
+    overflow: hidden;
+}
+.pe-stream-header {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.5rem;
+    border-bottom: 1px solid var(--light-border);
+    font-size: 0.8em;
+    user-select: none;
+}
+.pe-stream-status {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: bold;
+}
+.pe-stream-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex: 0 0 auto;
+}
+.pe-stream-btn {
+    padding: 0.1rem 0.45rem;
+    border-radius: 0.35rem;
+    font-size: 0.9em;
+    line-height: 1.3;
+}
+.pe-stream-drawer .pe-stream-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+.pe-stream-body {
+    padding: 0.45rem 0.6rem;
+    max-height: 11rem;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.88em;
+    line-height: 1.4;
+    user-select: text;
+}
+.pe-stream-body.pe-stream-thinking {
+    font-style: italic;
+    color: color-mix(in srgb, var(--text) 68%, var(--background));
 }
